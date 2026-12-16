@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { describe, expect, it, vi } from 'vitest';
+import { handleTabListKeyDown } from '../src/lib/a11y';
 import type { BarWindow, Envelope, Workspace } from '../src/api/types';
 import { plotBars } from '../src/components/PriceChart';
 import { compareDecimal, toFixed, toPercent } from '../src/lib/decimal';
@@ -159,5 +161,53 @@ describe('mock server honours contract semantics', () => {
     const next = poll(start.resume_cursor);
     expect(next.events.length).toBeGreaterThan(0);
     expect(poll('old-epoch:3').reset_required).toBe(true);
+  });
+});
+
+describe('tablist keyboard navigation (handleTabListKeyDown)', () => {
+  it('navigates ArrowRight/ArrowLeft/Home/End, wraps around, and skips disabled tabs', () => {
+    const container = document.createElement('div');
+    container.setAttribute('role', 'tablist');
+    const clicks: string[] = [];
+    const tabs = ['t0', 't1', 't2', 't3'].map((id, i) => {
+      const btn = document.createElement('button');
+      btn.setAttribute('role', 'tab');
+      btn.textContent = id;
+      if (i === 1) btn.disabled = true;
+      btn.addEventListener('click', () => clicks.push(id));
+      container.appendChild(btn);
+      return btn;
+    });
+    document.body.appendChild(container);
+    try {
+      const fire = (target: HTMLElement, key: string) => {
+        const preventDefault = vi.fn();
+        handleTabListKeyDown({ key, target, currentTarget: container, preventDefault } as unknown as ReactKeyboardEvent<HTMLElement>);
+        return preventDefault;
+      };
+      tabs[0]!.focus();
+      const p1 = fire(tabs[0]!, 'ArrowRight');
+      expect(p1).toHaveBeenCalledTimes(1);
+      expect(document.activeElement).toBe(tabs[2]); // skipped disabled t1
+      expect(clicks).toEqual(['t2']);
+
+      fire(tabs[2]!, 'End');
+      expect(document.activeElement).toBe(tabs[3]);
+      expect(clicks).toEqual(['t2', 't3']);
+
+      fire(tabs[3]!, 'ArrowRight');
+      expect(document.activeElement).toBe(tabs[0]); // wrapped around
+      expect(clicks).toEqual(['t2', 't3', 't0']);
+
+      fire(tabs[0]!, 'ArrowLeft');
+      expect(document.activeElement).toBe(tabs[3]); // reverse wrap
+      expect(clicks).toEqual(['t2', 't3', 't0', 't3']);
+
+      fire(tabs[3]!, 'Home');
+      expect(document.activeElement).toBe(tabs[0]);
+      expect(clicks).toEqual(['t2', 't3', 't0', 't3', 't0']);
+    } finally {
+      container.remove();
+    }
   });
 });

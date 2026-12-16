@@ -761,9 +761,15 @@ TAPE_SCHEMA = {
         "tape_version": {"type": "string"}}}
 
 
-def validate_tape_payload(payload: Mapping[str, Any]) -> None:
-    from jsonschema import Draft202012Validator
+_TAPE_VALIDATOR = None
 
-    errs = sorted(Draft202012Validator(TAPE_SCHEMA).iter_errors(payload), key=lambda e: list(e.path))
+
+def validate_tape_payload(payload: Mapping[str, Any]) -> None:
+    global _TAPE_VALIDATOR
+    if _TAPE_VALIDATOR is None:
+        from jsonschema import Draft202012Validator
+
+        _TAPE_VALIDATOR = Draft202012Validator(TAPE_SCHEMA)
+    errs = sorted(_TAPE_VALIDATOR.iter_errors(payload), key=lambda e: list(e.path))
     if errs:
         raise ValueError("tape payload: " + "; ".join(e.message for e in errs[:3]))

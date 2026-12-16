@@ -197,11 +197,16 @@ class LedgerRepo:
             return session.append(event, ctx)
 
     # -- reads / rebuild ------------------------------------------------------------
-    def events(self, account_id: uuid.UUID) -> list[dict]:
+    def events(self, account_id: uuid.UUID, *, through: int | None = None) -> list[dict]:
+        """Read only the requested prefix when replaying a historical account version."""
+        sql = ("select account_sequence,event_type,source_event_id,payload,effective_at "
+               "from execution.account_event where account_id=%s")
+        params: list[uuid.UUID | int] = [account_id]
+        if through is not None:
+            sql += " and account_sequence<=%s"
+            params.append(through)
         out = []
-        for r in self.conn.execute("select account_sequence,event_type,source_event_id,payload,effective_at "
-                                   "from execution.account_event where account_id=%s order by account_sequence",
-                                   (account_id,)):
+        for r in self.conn.execute(sql + " order by account_sequence", params):
             out.append({"event_id": r["source_event_id"], "sequence": r["account_sequence"], "kind": r["event_type"],
                         "effective_at": r["effective_at"].astimezone(timezone.utc).isoformat(), "payload": r["payload"]})
         return out

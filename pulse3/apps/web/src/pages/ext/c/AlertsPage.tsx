@@ -1,10 +1,13 @@
 /** 告警: user alerts in a window grouped by tier (P0/P1/P2 from the evidence artifact), delivery state badges, rule editor. */
-import { useQueries } from '@tanstack/react-query';
+import { useMutation, useQueries, useQueryClient } from '@tanstack/react-query';
 import { useMemo, useState } from 'react';
+import { ApiError } from '../../../api/client';
 import { Badge } from '../../../components/Badges';
 import { EmptyState, Loading, SectionTitle } from '../../../components/States';
+import { useToast } from '../../../components/Toast';
 import { fmtTime } from '../../../lib/format';
 import type { Tone } from '../../../lib/version';
+import { liveOps } from '../../bf/live/api';
 import { AlertRuleEditor } from './AlertRuleEditor';
 import { CHANNEL_LABEL, DELIVERY_LABEL, TIER_LABEL, TIER_ORDER, TIER_SHORT, groupAlertsByTier, parseDelivery, parseEvidence, type AlertItem, type TierKey } from './alertTier';
 import { fetchArtifact } from './api';
@@ -34,9 +37,10 @@ function fmtHeld(v: unknown): string {
   return typeof v === 'string' ? v : JSON.stringify(v);
 }
 
-function AlertRow({ item }: { item: AlertItem }) {
+function AlertRow({ item, onResolve, resolving }: { item: AlertItem; onResolve: (alertId: string) => void; resolving: boolean }) {
   const { alert: a, evidence: ev } = item;
   const [open, setOpen] = useState(false);
+  const isResolved = Boolean(a.outcome_artifact);
   return (
     <li className={`card item tier-${ev?.tier ?? 'unknown'}`}>
       <div className="item-head">
@@ -46,7 +50,20 @@ function AlertRow({ item }: { item: AlertItem }) {
         <span className="grow" />
         <span className="muted small">{fmtTime(a.raised_at)}</span>
       </div>
-      <div className="item-head"><DeliveryBadges states={a.delivery_states} />{a.outcome_artifact && <Badge tone="neutral">有处理结果</Badge>}</div>
+      <div className="item-head">
+        <DeliveryBadges states={a.delivery_states} />
+        {isResolved ? (
+          <Badge tone="good">已处理</Badge>
+        ) : (
+          <button
+            className="btn btn-small"
+            onClick={() => onResolve(a.alert_id)}
+            disabled={resolving}
+          >
+            标记已处理
+          </button>
+        )}
+      </div>
       {ev?.verification_note && <p className="flag flag-warn" style={{ margin: 0 }}>{ev.verification_note}</p>}
       {ev && ev.instruments.length > 0 && <div className="inst-line">{ev.instruments.map((i) => <StockLink key={i.instrument_id} id={i.instrument_id} code={i.code} name={i.name} />)}</div>}
       <div><button className="link-btn" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? '收起依据' : '查看依据'}</button></div>
@@ -71,40 +88,107 @@ function AlertRow({ item }: { item: AlertItem }) {
 }
 
 export function AlertsPage() {
+  const qc = useQueryClient();
+  const toast = useToast();
   const [now, refresh] = useNowAnchor();
   const [days, setDays] = useState<number>(7);
   const [tier, setTier] = useState<TierKey | 'all'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'open' | 'resolved'>('all');
   const win = useMemo(() => windowLastDays(days, now), [days, now]);
   const paged = usePaged<ListUserAlertsData>('list-user-alerts', { window: win });
+  const syncSmart = useMutation({
+    mutationFn: () => liveOps.syncSmartAlerts(),
+    onSuccess: (res) => {
+      const dd = res.data;
+      toast.push(
+        'good',
+        `智能监控已同步：新增规则 ${dd.rules_initialized} 条，触发市场/自选信号 ${dd.smart_alerts_raised} 条，新闻告警 ${dd.news_intents_raised} 条`,
+      );
+      void qc.invalidateQueries({ queryKey: ['extc'] });
+      refresh();
+    },
+    onError: (err) => toast.push('bad', err instanceof ApiError ? err.message : '智能监控同步失败，请稍后重试'),
+  });
+  const resolveMut = useMutation({
+    mutationFn: (body: { alert_ids?: string[]; resolve_all_open?: boolean }) => liveOps.resolveAlerts(body),
+    onSuccess: (res) => {
+      toast.push('good', `已将 ${res.data.resolved_count} 条告警标记为已处理`);
+      void qc.invalidateQueries({ queryKey: ['extc'] });
+      refresh();
+    },
+    onError: (err) => toast.push('bad', err instanceof ApiError ? err.message : '告警处理失败，请稍后重试'),
+  });
   const alerts: AlertView[] = paged.pages.flatMap((p) => p.data.alerts);
+  const openCount = alerts.filter((a) => !a.outcome_artifact).length;
+  const resolvedCount = alerts.length - openCount;
   const evQ = useQueries({
     queries: alerts.map((a) => ({
       queryKey: ['extc', 'artifact', a.evidence_artifact.ref], queryFn: ({ signal }: { signal: AbortSignal }) => fetchArtifact(a.evidence_artifact, signal), staleTime: Infinity,
     })),
   });
-  const items: AlertItem[] = alerts.map((a, i) => ({ alert: a, evidence: parseEvidence(evQ[i]?.data?.data.body) }));
+  const items: AlertItem[] = alerts
+    .map((a, i) => ({ alert: a, evidence: parseEvidence(evQ[i]?.data?.data.body) }))
+    .filter((it) => (statusFilter === 'open' ? !it.alert.outcome_artifact : statusFilter === 'resolved' ? Boolean(it.alert.outcome_artifact) : true));
   const groups = groupAlertsByTier(items);
   const counts = Object.fromEntries(groups.map((g) => [g.tier, g.items.length])) as Partial<Record<TierKey, number>>;
   const shown = groups.filter((g) => tier === 'all' || g.tier === tier);
 
   return (
     <div className="page">
-      <SectionTitle title="告警" hint="P0 持仓负面 / P1 持仓所在行业的政策负面 / P2 自选或正面 / 规则（你自己设置的个股或行业规则）。分级和标题来自每条告警的证据，证据未读到时归入「未分级」。" right={<button className="btn btn-small" onClick={refresh}>刷新</button>} />
+      <SectionTitle
+        title="告警中心 · 实时风控与机会触发"
+        hint="P0 止损/高位追高预警/持仓负面 · P1 宽基ETF放量共振/风控闸门/行业政策负面 · P2 低吸触达/自选正面 · 自定义规则。定时巡检每30分钟自动评估。"
+        right={
+          <div className="chips">
+            <button
+              className="btn btn-small btn-on"
+              onClick={() => syncSmart.mutate()}
+              disabled={syncSmart.isPending}
+            >
+              {syncSmart.isPending ? '扫描中…' : '一键启用智能监控并扫描'}
+            </button>
+            {openCount > 0 && (
+              <button
+                className="btn btn-small"
+                onClick={() => resolveMut.mutate({ resolve_all_open: true })}
+                disabled={resolveMut.isPending}
+              >
+                全部标为已处理（{openCount}）
+              </button>
+            )}
+            <button className="btn btn-small" onClick={refresh}>刷新</button>
+          </div>
+        }
+      />
       <div className="filters">
         <label className="select-label">时间范围
           <select value={days} onChange={(e) => setDays(Number(e.target.value))}>{DAYS.map((d) => <option key={d} value={d}>最近 {d} 天</option>)}</select>
         </label>
+        <div className="segmented" role="group" aria-label="按处理状态筛选">
+          <button className={statusFilter === 'all' ? 'on' : ''} onClick={() => setStatusFilter('all')}>全部状态 {alerts.length}</button>
+          <button className={statusFilter === 'open' ? 'on' : ''} onClick={() => setStatusFilter('open')}>待处理 {openCount}</button>
+          <button className={statusFilter === 'resolved' ? 'on' : ''} onClick={() => setStatusFilter('resolved')}>已处理 {resolvedCount}</button>
+        </div>
         <div className="segmented" role="group" aria-label="按分级筛选">
-          <button className={tier === 'all' ? 'on' : ''} aria-pressed={tier === 'all'} onClick={() => setTier('all')}>全部 {alerts.length}</button>
+          <button className={tier === 'all' ? 'on' : ''} aria-pressed={tier === 'all'} onClick={() => setTier('all')}>全部 {items.length}</button>
           {TIER_ORDER.map((t) => <button key={t} className={tier === t ? 'on' : ''} aria-pressed={tier === t} onClick={() => setTier(t)}>{TIER_SHORT[t]} {counts[t] ?? 0}</button>)}
         </div>
       </div>
       <Strip meta={paged.pages[0]?.meta} title="告警列表" />
-      {paged.isLoading ? <Loading /> : paged.error ? <ExtError error={paged.error} onRetry={paged.refetch} what="告警" /> : alerts.length === 0 ? <EmptyState>这段时间没有告警。</EmptyState> : shown.length === 0 ? <EmptyState>所选分级下没有告警。</EmptyState> : (
+      {paged.isLoading ? <Loading /> : paged.error ? <ExtError error={paged.error} onRetry={paged.refetch} what="告警" /> : alerts.length === 0 ? <EmptyState>这段时间没有告警。</EmptyState> : shown.length === 0 ? <EmptyState>所选筛选条件下没有告警。</EmptyState> : (
         shown.map((g) => (
           <section key={g.tier} className="tier-group" aria-label={TIER_LABEL[g.tier]}>
             <h3>{TIER_LABEL[g.tier]}（{g.items.length}）</h3>
-            <ul className="cards-list">{g.items.map((it) => <AlertRow key={it.alert.alert_id} item={it} />)}</ul>
+            <ul className="cards-list">
+              {g.items.map((it) => (
+                <AlertRow
+                  key={it.alert.alert_id}
+                  item={it}
+                  onResolve={(id) => resolveMut.mutate({ alert_ids: [id] })}
+                  resolving={resolveMut.isPending}
+                />
+              ))}
+            </ul>
           </section>
         ))
       )}

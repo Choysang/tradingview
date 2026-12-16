@@ -225,9 +225,11 @@ class DataService:
             for x in m.members:
                 self.lake.read_object(x)  # re-verifies every member's sha256
             return
+        import pyarrow.parquet as pq
+
         total = 0
         for x in m.members:
-            total += pl.read_parquet(io.BytesIO(self.lake.read_object(x))).height
+            total += pq.read_metadata(io.BytesIO(self.lake.read_object(x))).num_rows
         if total != expected:
             raise ValueError(f"lake rows {total} != expected {expected}")
 
@@ -265,6 +267,12 @@ class DataService:
         ids = tuple(sorted(df["instrument_id"].unique().to_list()))
         if not ids:
             raise ValueError("no visible input rows at decision_as_of")
+        parts = {
+            k[0]: g
+            for k, g in df.sort(["instrument_id", "trade_date"]).partition_by(
+                "instrument_id", as_dict=True, maintain_order=True
+            ).items()
+        }
         out = []
         for fid, params in specs:
             key = F.make_key(fid, params, instrument_ids=ids, timeframe="1d", adjustment_mode=cov.get("adjustment_mode", "raw"),
@@ -283,7 +291,7 @@ class DataService:
             try:
                 frames = []
                 for iid in ids:
-                    g = df.filter(pl.col("instrument_id") == iid).sort("trade_date")
+                    g = parts[iid]
                     f = lambda c: tuple(None if v is None else float(v) for v in g[c].to_list())  # noqa: E731
                     series = Series(tuple(d.isoformat() for d in g["trade_date"].to_list()), f(price[0]), f(price[1]), f(price[2]),
                                     f(price[3]), f("volume_shares"))

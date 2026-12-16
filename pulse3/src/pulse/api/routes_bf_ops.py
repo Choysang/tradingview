@@ -21,6 +21,7 @@ from pulse.adapters.postgres.commands import PgCommandStore
 from pulse.api.auth import principal
 from pulse.api.deps import conn_dep
 from pulse.api.envelope import ApiError, meta, respond_backfill
+from pulse.api.request_validation import check_params, check_request
 from pulse.application import alert_service, bf_ops_service, forward_monitor
 from pulse.application import bindings as B
 from pulse.application.ports.errors import Conflict
@@ -36,19 +37,7 @@ router = APIRouter()
 
 
 def _version() -> str:
-    return contracts._load("backfill_ops.schema.json")["x-contract-version"]
-
-
-def _violation(e: contracts.ContractViolation) -> ApiError:
-    return ApiError(400, "INVALID_CONTRACT", "请求不符合合同",
-                    field_errors=[{"path": x.split(":", 1)[0] or "/", "code": "invalid", "message": x.split(":", 1)[-1].strip()[:200]} for x in e.errors[:10]])
-
-
-def _no_unknown_params(request: Request, allowed: set[str]) -> None:
-    unknown = sorted(set(request.query_params) - allowed)
-    if unknown:
-        raise ApiError(400, "INVALID_CONTRACT", "未知参数: " + ", ".join(unknown),
-                       field_errors=[{"path": "/" + u, "code": "unknown_parameter", "message": "不在请求合同中"} for u in unknown])
+    return contracts.schema(contracts.backfill_id("ops"))["x-contract-version"]
 
 
 # ---- agent access -------------------------------------------------------------------------------------------------------------------
@@ -72,10 +61,7 @@ def test_push(request: Request, body: dict = Body(...), key: str = Header(..., a
         raise ApiError(400, "INVALID_CONTRACT", "body.idempotency_key 与 Idempotency-Key 不一致")
     req = {**body, "idempotency_key": key}
     sid = contracts.backfill_id(LANE)
-    try:
-        contracts.check("TestPushRequest", req, sid)
-    except contracts.ContractViolation as e:
-        raise _violation(e) from e
+    check_request("TestPushRequest", req, sid)
     bf_ops_service.ensure_command_binding(conn, "sendTestPush", "POST", "/v1/x/bf/ops/test-push", "AlertService.send_test_push")
     try:
         res = PgCommandStore(conn).execute(
@@ -93,7 +79,7 @@ def test_push(request: Request, body: dict = Body(...), key: str = Header(..., a
          openapi_extra={"x-auth": "session"})
 def forward_monitor_read(request: Request, slot: str = B.SLOT_KEY, release_id: UUID | None = None, limit: int = 30, conn=Depends(conn_dep)):
     principal(request)
-    _no_unknown_params(request, {"slot", "release_id", "limit"})
+    check_params(request, {"slot", "release_id", "limit"})
     if not 1 <= limit <= MAX_RELEASES:
         raise ApiError(400, "INVALID_CONTRACT", f"limit 必须在 1 到 {MAX_RELEASES} 之间")
     rows = forward_monitor.read_rows(conn, LakeStore(config.load().lake_root), slot=slot, release_id=release_id, limit_releases=limit)

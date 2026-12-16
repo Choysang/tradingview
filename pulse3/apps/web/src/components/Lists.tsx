@@ -2,6 +2,7 @@
  * Shared list rows: instruments in a ranking / pool / watchlist, and the
  * fast-heating component panel. Order is always the server order.
  */
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { AnalysisRelease, CandidatePoolItem, RankingEntry } from '../api/types';
 import { useInstrumentLabel } from '../hooks/useInstrumentLabel';
@@ -50,6 +51,26 @@ export function WatchStar({ instrumentId, releaseId }: { instrumentId: string; r
 
 const STATUS_TONE: Record<RankingEntry['action_status'], Tone> = { actionable: 'good', watching: 'neutral', blocked: 'warn', missing_data: 'bad' };
 
+// A name needs a full release-specific workspace. Start fetching a little before the row is visible.
+function RankingLink({ id, releaseId, horizonKey }: { id: string; releaseId: string | null; horizonKey?: string }) {
+  const link = useRef<HTMLAnchorElement>(null);
+  const [ready, setReady] = useState(() => typeof IntersectionObserver === 'undefined');
+  useEffect(() => {
+    if (ready || !link.current) return;
+    const observer = new IntersectionObserver(([row]) => {
+      if (row?.isIntersecting) setReady(true);
+    }, { rootMargin: '600px 0px' });
+    observer.observe(link.current);
+    return () => observer.disconnect();
+  }, [ready]);
+
+  return (
+    <Link ref={link} to={stockHref(id, releaseId, horizonKey)} className="row-link" onFocus={() => setReady(true)}>
+      {ready ? <InstrumentName instrumentId={id} releaseId={releaseId} /> : <b>证券 {id.slice(0, 8)}</b>}
+    </Link>
+  );
+}
+
 export function RankingRows({ entries, releaseId, horizonKey }: { entries: readonly RankingEntry[]; releaseId: string | null; horizonKey?: string }) {
   return (
     <ol className="rows" aria-label="排名列表（顺序由服务端固定）">
@@ -59,9 +80,7 @@ export function RankingRows({ entries, releaseId, horizonKey }: { entries: reado
           <li key={e.instrument_id} className="row">
             <span className="rank" title="研究机会顺序 alpha_rank">{e.alpha_rank}</span>
             <div className="row-main">
-              <Link to={stockHref(e.instrument_id, releaseId, horizonKey)} className="row-link">
-                <InstrumentName instrumentId={e.instrument_id} releaseId={releaseId} />
-              </Link>
+              <RankingLink key={releaseId} id={e.instrument_id} releaseId={releaseId} horizonKey={horizonKey} />
               <div className="row-sub">
                 {prob ? <Badge tone="good" title="仅在事件定义并校准后才显示概率">校准概率 {prob}</Badge> : <span className="muted small">相对分 {toFixed(e.relative_rank_score, 2) ?? <MissingText />}，不是上涨概率</span>}
                 {e.plan_ref === null && <Badge tone="warn" title="本次发布没有为它生成计划">无交易计划</Badge>}

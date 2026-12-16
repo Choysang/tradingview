@@ -15,7 +15,6 @@ The ledger import is a CLI step (``python -m pulse.workers.lab import-ledger``),
 from __future__ import annotations
 
 from datetime import timedelta
-from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, Header, Request
 
@@ -26,6 +25,7 @@ from pulse.api import deps
 from pulse.api.auth import principal
 from pulse.api.deps import conn_dep
 from pulse.api.envelope import ApiError, meta, respond_backfill
+from pulse.api.request_validation import check_params, check_request, optional_uuid
 from pulse.application import bf_lab_ledger as LED
 from pulse.application import bf_lab_service as LAB
 from pulse.application.ports.errors import Conflict
@@ -34,27 +34,6 @@ router = APIRouter(prefix="/v1/x/bf/lab")
 LANE = LAB.LANE
 SESSION = {"x-auth": "session"}
 TTL = timedelta(days=7)
-
-
-def _violation(e: contracts.ContractViolation) -> ApiError:
-    return ApiError(400, "INVALID_CONTRACT", "请求不符合合同",
-                    field_errors=[{"path": x.split(":", 1)[0] or "/", "code": "invalid", "message": x.split(":", 1)[-1].strip()[:200]} for x in e.errors[:10]])
-
-
-def _only(request: Request, allowed: set[str]) -> None:
-    unknown = sorted(set(request.query_params) - allowed)
-    if unknown:
-        raise ApiError(400, "INVALID_CONTRACT", "未知参数: " + ", ".join(unknown),
-                       field_errors=[{"path": "/" + u, "code": "unknown_parameter", "message": "不在请求合同中"} for u in unknown])
-
-
-def _uuid(raw: str | None, name: str) -> UUID | None:
-    if not raw:
-        return None
-    try:
-        return UUID(raw)
-    except ValueError as e:
-        raise ApiError(400, "INVALID_CONTRACT", f"{name} 不是合法的 UUID") from e
 
 
 def _sha(raw: str | None) -> str | None:
@@ -72,7 +51,7 @@ def _err(e: LED.LedgerError | LAB.LabError) -> ApiError:
 def ledger(request: Request, verdict: str | None = None, track: str | None = None, round: str | None = None, q: str | None = None,
            ledger_sha256: str | None = None, offset: int = 0, limit: int = 100, conn=Depends(conn_dep)):
     principal(request)
-    _only(request, {"verdict", "track", "round", "q", "ledger_sha256", "offset", "limit"})
+    check_params(request, {"verdict", "track", "round", "q", "ledger_sha256", "offset", "limit"})
     try:
         data = LED.ledger_list(conn, ledger_sha256=_sha(ledger_sha256), verdict=verdict or None, track=track or None, rnd=round or None, q=q or None,
                                offset=offset, limit=limit)
@@ -91,7 +70,7 @@ def ledger_imports(request: Request, conn=Depends(conn_dep)):
             openapi_extra=SESSION)
 def ledger_entry(entry_id: str, request: Request, ledger_sha256: str | None = None, conn=Depends(conn_dep)):
     principal(request)
-    _only(request, {"ledger_sha256"})
+    check_params(request, {"ledger_sha256"})
     try:
         data = LED.ledger_entry(conn, entry_id, _sha(ledger_sha256))
     except LED.LedgerError as e:
@@ -103,7 +82,7 @@ def ledger_entry(entry_id: str, request: Request, ledger_sha256: str | None = No
             openapi_extra=SESSION)
 def retired_tools(request: Request, tool: str | None = None, ledger_id: str | None = None, conn=Depends(conn_dep)):
     principal(request)
-    _only(request, {"tool", "ledger_id"})
+    check_params(request, {"tool", "ledger_id"})
     return respond_backfill(LANE, "RetiredTools", LED.retired_tools(conn, tool=tool or None, ledger_id=ledger_id or None), meta())
 
 
@@ -111,7 +90,7 @@ def retired_tools(request: Request, tool: str | None = None, ledger_id: str | No
 @router.get("/tearsheet", operation_id="getLabTearSheet", summary="Tear sheet of a stored playbook replay or of a paper book", openapi_extra=SESSION)
 def tearsheet(request: Request, catalog_id: str | None = None, experiment_id: str | None = None, book_key: str | None = None, conn=Depends(conn_dep)):
     pid = principal(request)
-    _only(request, {"catalog_id", "experiment_id", "book_key"})
+    check_params(request, {"catalog_id", "experiment_id", "book_key"})
     given = [x for x in (catalog_id, experiment_id, book_key) if x]
     if len(given) != 1:
         raise ApiError(400, "INVALID_CONTRACT", "catalog_id、experiment_id、book_key 必须且只能给一个")
@@ -119,7 +98,7 @@ def tearsheet(request: Request, catalog_id: str | None = None, experiment_id: st
         if book_key:
             data = LAB.book_tearsheet(conn, pid, book_key)
         else:
-            data = LAB.replay_tearsheet(conn, catalog_id=catalog_id or None, experiment_id=_uuid(experiment_id, "experiment_id"))
+            data = LAB.replay_tearsheet(conn, catalog_id=catalog_id or None, experiment_id=optional_uuid(experiment_id, "experiment_id"))
     except LAB.LabError as e:
         raise _err(e) from e
     return respond_backfill(LANE, "TearSheetData", data, meta(quality_status="partial"))
@@ -142,10 +121,7 @@ def batch_compare(request: Request, tasks: BackgroundTasks, body: dict = Body(..
         raise ApiError(400, "INVALID_CONTRACT", "body.idempotency_key 与 Idempotency-Key 不一致")
     req = {**body, "idempotency_key": key}
     sid = contracts.backfill_id(LANE)
-    try:
-        contracts.check("BatchCompareRequest", req, sid)
-    except contracts.ContractViolation as e:
-        raise _violation(e) from e
+    check_request("BatchCompareRequest", req, sid)
     LAB.ensure_command_binding(conn)
     now = LAB.utc_now()
     try:
@@ -163,7 +139,7 @@ def batch_compare(request: Request, tasks: BackgroundTasks, body: dict = Body(..
 @router.get("/batch-compare", operation_id="listLabBatchCompare", summary="Your batch comparison runs, newest first", openapi_extra=SESSION)
 def batch_list(request: Request, limit: int = 20, cursor: str | None = None, conn=Depends(conn_dep)):
     pid = principal(request)
-    _only(request, {"limit", "cursor"})
+    check_params(request, {"limit", "cursor"})
     try:
         data = LAB.list_runs(conn, pid, limit, cursor or None)
     except LAB.LabError as e:
@@ -174,7 +150,7 @@ def batch_list(request: Request, limit: int = 20, cursor: str | None = None, con
 @router.get("/batch-compare/{job_run_id}", operation_id="getLabBatchCompare", summary="One batch comparison run with its result", openapi_extra=SESSION)
 def batch_get(job_run_id: str, request: Request, conn=Depends(conn_dep)):
     pid = principal(request)
-    rid = _uuid(job_run_id, "job_run_id")
+    rid = optional_uuid(job_run_id, "job_run_id")
     assert rid is not None
     try:
         data = LAB.get_run(conn, pid, rid)

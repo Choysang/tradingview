@@ -10,6 +10,8 @@ Not covered: intraday quotes (cards show the release session close), name search
 """
 from __future__ import annotations
 
+import threading
+import time
 import uuid
 from datetime import date, timedelta
 from decimal import ROUND_HALF_EVEN, Decimal
@@ -55,10 +57,10 @@ def _amount(b: Bar) -> Decimal | None:
     return None if b.c is None or b.v is None else _q(b.c * b.v, _Q2)
 
 
-def _bars(conn: psycopg.Connection, release: Mapping[str, Any], ids: Sequence[str]) -> dict[str, list[Bar]]:
+def _bars(conn: psycopg.Connection, release: Mapping[str, Any], ids: Sequence[str], *, lookback_days: int = LOOKBACK_DAYS) -> dict[str, list[Bar]]:
     as_of = release["decision_as_of"]
     until = as_of.astimezone(MT.B.CST).date()
-    return MT.load_bars(conn, list(ids), as_of, release["availability_policy_version"], until=until, since=until - timedelta(days=LOOKBACK_DAYS))
+    return MT.load_bars(conn, list(ids), as_of, release["availability_policy_version"], until=until, since=until - timedelta(days=lookback_days))
 
 
 # ---------------------------------------------------------------------------------------------------- watch cards
@@ -100,6 +102,15 @@ def watch_cards(conn: psycopg.Connection, release: Mapping[str, Any], ids: Seque
 
 
 # ---------------------------------------------------------------------------------------------------- theme map
+_TMAP_LOCK = threading.Lock()
+_TMAP_CACHE: dict[tuple, tuple[float, dict]] = {}
+_TMAP_TTL = 120.0
+_TMAP_LOOKBACK_DAYS = 21               # 2 trading sessions even across 9-day national holidays
+
+
+from pulse.domain.common import db_identity as _db_id
+
+
 def theme_map(conn: psycopg.Connection, lake: LakeStore, release: Mapping[str, Any], taxonomy_id: str, taxonomy_version: int) -> dict:
     run = conn.execute("SELECT membership_snapshot_id FROM decision.ranking_run WHERE release_id=%s AND ranking_scope='sector_overview'"
                        " AND taxonomy_id=%s AND taxonomy_version=%s ORDER BY created_at DESC LIMIT 1",
@@ -107,13 +118,21 @@ def theme_map(conn: psycopg.Connection, lake: LakeStore, release: Mapping[str, A
     if run is None or run["membership_snapshot_id"] is None:
         raise BoardError(404, "NOT_FOUND", "该发布中没有这个分类的板块总览")
     snap = run["membership_snapshot_id"]
+    ckey = (_db_id(conn), str(lake.root), str(release["release_id"]), str(release["decision_as_of"]), taxonomy_id, taxonomy_version, str(snap))
+    now_m = time.monotonic()
+    with _TMAP_LOCK:
+        hit = _TMAP_CACHE.get(ckey)
+        if hit is not None and now_m - hit[0] <= _TMAP_TTL:
+            return hit[1]
     _, df = MT.dataset_frame(conn, lake, snap)
     df = df.select(["node_id", "instrument_id"]).unique()
     members: dict[str, list[str]] = {}
     for node, iid in zip(df["node_id"].to_list(), df["instrument_id"].to_list()):
         members.setdefault(node, []).append(str(iid))
     ids = sorted({i for v in members.values() for i in v})
-    bars = _bars(conn, release, ids) if ids else {}
+    bars = _bars(conn, release, ids, lookback_days=_TMAP_LOOKBACK_DAYS) if ids else {}
+    if not bars and ids:
+        bars = _bars(conn, release, ids, lookback_days=LOOKBACK_DAYS)
     sessions = sorted({b.d for s in bars.values() for b in s})
     session: date | None = sessions[-1] if sessions else None
     prev_session = sessions[-2] if len(sessions) > 1 else None
@@ -136,9 +155,14 @@ def theme_map(conn: psycopg.Connection, lake: LakeStore, release: Mapping[str, A
         nodes.append({"node_id": node, "name": names.get(node, node), "members": len(members[node]), "observed": len(got), "pct_samples": len(pcts),
                       "amount_estimate_cny": _q(sum(amounts, Decimal(0)), _Q2) if amounts else None,
                       "avg_pct": _q(sum(pcts, Decimal(0)) / len(pcts), _Q4) if pcts else None})
-    return {"release_id": release["release_id"], "taxonomy_id": taxonomy_id, "taxonomy_version": taxonomy_version,
-            "membership_snapshot_id": snap, "session": session, "amount_is_estimate": True,
-            "method": METHOD + "; avg_pct is the equal-weight mean of members with a verifiable move", "nodes": nodes}
+    out = {"release_id": release["release_id"], "taxonomy_id": taxonomy_id, "taxonomy_version": taxonomy_version,
+           "membership_snapshot_id": snap, "session": session, "amount_is_estimate": True,
+           "method": METHOD + "; avg_pct is the equal-weight mean of members with a verifiable move", "nodes": nodes}
+    with _TMAP_LOCK:
+        if len(_TMAP_CACHE) > 24:
+            _TMAP_CACHE.clear()
+        _TMAP_CACHE[ckey] = (now_m, out)
+    return out
 
 
 # ---------------------------------------------------------------------------------------------------- search

@@ -5,6 +5,7 @@
  */
 import { useState } from 'react';
 import { Badge } from '../../../components/Badges';
+import { ScrollableTable } from '../../../components/ScrollableTable';
 import { EmptyState, ErrorState, Loading, SectionTitle } from '../../../components/States';
 import './fwdlog.css';
 import { useExperiments, useRows } from './api';
@@ -66,7 +67,7 @@ export function RowsTable({ experimentKey, rows }: { experimentKey: ExperimentKe
   const cols = COLUMNS[experimentKey];
   if (!rows.length) return <EmptyState>还没有记录。每日步骤跑过之后才会出现，这里不补数。</EmptyState>;
   return (
-    <div className="fl-rows-wrap">
+    <div className="table-wrap">
       <table className="fl-rows small" aria-label={`${experimentKey} 每日记录`}>
         <thead><tr><th>交易日</th>{cols.map((c) => <th key={c.head}>{c.head}</th>)}</tr></thead>
         <tbody>
@@ -81,7 +82,7 @@ export function RowsTable({ experimentKey, rows }: { experimentKey: ExperimentKe
 
 export function RuleTable({ rules }: { rules: RuleRow[] }) {
   return (
-    <div className="fl-rows-wrap">
+    <div className="table-wrap">
       <table className="fl-rows small" aria-label="卖出规则并排">
         <thead><tr><th>规则</th><th>触发</th><th>相对成本均值%</th><th>相对收盘均值%</th><th>相对收盘中位%</th><th>好于收盘占比</th></tr></thead>
         <tbody>
@@ -117,7 +118,7 @@ export function ExperimentCardView({ card }: { card: ExperimentCard }) {
       <p className="small muted" data-testid="decision">
         {card.decision.decided ? `已到决策日：${card.decision.verdict ?? '见指标'}` : (card.decision.pending_reason ?? '决策日未到')}
       </p>
-      <table className="fl-metrics small" aria-label="预注册指标">
+      <ScrollableTable className="fl-metrics small" aria-label="预注册指标">
         <tbody>
           {card.metrics.map((m) => (
             <tr key={m.name}>
@@ -126,7 +127,7 @@ export function ExperimentCardView({ card }: { card: ExperimentCard }) {
             </tr>
           ))}
         </tbody>
-      </table>
+      </ScrollableTable>
       {card.rule_table && <RuleTable rules={card.rule_table} />}
       {card.pending.length > 0 && (
         <details className="small">

@@ -25,7 +25,7 @@ import logging
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Callable
+from typing import Callable, Sequence
 from uuid import UUID
 
 import psycopg
@@ -530,3 +530,333 @@ def _job_scan(conn, run, args) -> dict:
 @ops_service.register_handler("AlertService.deliver")
 def _job_deliver(conn, run, args) -> dict:
     return deliver(conn, ops_service.now_utc())
+
+
+# ---- closed-loop smart market / ETF / regime / watchlist alerts --------------------------------------------------------
+SMART_RULE_NS = uuid.UUID("9e4f1a20-8c3b-4d5e-a7b1-2c6d8e0f4a19")
+DEFAULT_PRINCIPAL = UUID("00000000-0000-0000-0000-000000000001")
+
+
+def _active_principals(conn: psycopg.Connection) -> list[UUID]:
+    rows = conn.execute(
+        "SELECT DISTINCT principal_id FROM notification.destination"
+        " UNION SELECT DISTINCT principal_id FROM access.account_grant"
+    ).fetchall()
+    out = [r["principal_id"] for r in rows if r.get("principal_id")]
+    return out or [DEFAULT_PRINCIPAL]
+
+
+def emit_smart_signal_alert(
+    conn: psycopg.Connection,
+    principal: UUID,
+    *,
+    dedup_key: str,
+    tier: str,
+    headline: str,
+    category: str,
+    direction: str,
+    reason: str,
+    verification_note: str,
+    trigger_key: str,
+    release_id: UUID | None = None,
+    instruments: list[dict] | None = None,
+    industries: list[str] | None = None,
+    now: datetime | None = None,
+) -> bool:
+    """Idempotently emit one real closed-loop alert intent + evidence artifact + in-app/webhook delivery."""
+    now = now or ops_service.now_utc()
+    if conn.execute(
+        "SELECT 1 FROM notification.alert_intent WHERE principal_id=%s AND dedup_key=%s",
+        (principal, dedup_key),
+    ).fetchone():
+        return False
+
+    dests = ensure_destinations(conn, principal, now)
+    rule_id = uuid.uuid5(SMART_RULE_NS, f"{principal}|{category}")
+    body = {
+        "tier": tier,
+        "headline": headline,
+        "category": category,
+        "direction": direction,
+        "reason": reason,
+        "policy_version": "smart-closed-loop-v1",
+        "rule_id": str(rule_id),
+        "instruments": list(instruments or []),
+        "industries": list(industries or []),
+        "held_in_industry": [],
+        "claim_status": "系统实时量化核验",
+        "assertion_type": "signal",
+        "verification_note": verification_note,
+        "source_claim_revision_ids": [],
+        "claim_id": None,
+        "available_at": now,
+        "event_time": now,
+        "trigger": trigger_key,
+        "already_reacted": None,
+    }
+    art = ops_service.put_artifact(
+        conn,
+        kind="alert-evidence",
+        contract_id=EVIDENCE_CONTRACT,
+        schema_version=EVIDENCE_VERSION,
+        body=body,
+        owner=principal,
+    )
+    alert_id = uuid.uuid5(SMART_RULE_NS, f"{principal}|intent|{dedup_key}")
+    conn.execute(
+        "INSERT INTO notification.alert_intent("
+        " alert_id, principal_id, rule_id, rule_version, tier, dedup_key, based_on_release_id,"
+        " evidence_artifact, raised_at, expires_at, supersedes, source_claim_revision_id)"
+        " VALUES (%s,%s,%s,1,%s,%s,%s,%s,%s,%s,NULL,NULL)"
+        " ON CONFLICT (principal_id, dedup_key) DO NOTHING",
+        (
+            alert_id,
+            principal,
+            rule_id,
+            tier,
+            dedup_key,
+            release_id,
+            art["ref"],
+            now,
+            now + timedelta(seconds=T.ALERT_LIFETIME_SECONDS),
+        ),
+    )
+    for d in dests:
+        if not d["enabled"]:
+            continue
+        is_in_app = d["channel"] == "in_app"
+        conn.execute(
+            "INSERT INTO notification.delivery_attempt("
+            " attempt_id, alert_id, destination_id, attempt_number, status, started_at, completed_at)"
+            " VALUES (%s,%s,%s,1,%s,%s,%s)"
+            " ON CONFLICT DO NOTHING",
+            (
+                uuid.uuid5(SMART_RULE_NS, f"{alert_id}|deliv|{d['destination_id']}"),
+                alert_id,
+                d["destination_id"],
+                "confirmed" if is_in_app else "pending",
+                now,
+                now if is_in_app else None,
+            ),
+        )
+    n = conn.execute("SELECT count(*) AS n FROM notification.alert_intent WHERE principal_id=%s", (principal,)).fetchone()["n"]
+    PgOutbox(conn).append(
+        OutboxEvent(
+            event_id=uuid.uuid5(SMART_RULE_NS, f"{alert_id}|outbox"),
+            event_type="alert.raised",
+            schema_version="1",
+            aggregate_type="alert_inbox",
+            aggregate_id=str(principal),
+            aggregate_version=int(n or 1),
+            occurred_at=now,
+            producer_version="alert-service-v1",
+            payload={
+                "alert_id": str(alert_id),
+                "tier": tier,
+                "headline": headline,
+                "category": category,
+                "raised_at": now.isoformat(),
+            },
+        )
+    )
+    return True
+
+
+def evaluate_smart_market_alerts(conn: psycopg.Connection, lake, *, now: datetime | None = None) -> dict:
+    """Evaluate real-time ETF volume surge, regime gate, and watchlist/top-pick entry & stop signals."""
+    from pulse.application import live_screener_service as LS
+    from pulse.application import nexus_service as N
+
+    now = now or ops_service.now_utc()
+    principals = _active_principals(conn)
+    raised = 0
+    details: list[str] = []
+
+    rel = N._resolve_release(conn, None)
+    rid = rel["release_id"] if rel else None
+    rel_as_of = rel["decision_as_of"] if rel else now
+
+    ep = LS.get_etf_hardware_pulse(conn, lake)
+    regime = N._detect_real_market_regime(conn, rel_as_of)
+    sess = ep.get("session_date") or now.strftime("%Y-%m-%d")
+
+    # 1. Broad-based ETF surge / high-level chase guard alert
+    sig_code = ep.get("signal_code")
+    if sig_code in ("panic_support_surge", "low_base_breakout", "high_level_chase_risk"):
+        is_risk = sig_code == "high_level_chase_risk"
+        tier = "P0" if is_risk else "P1"
+        direction = "negative" if is_risk else "positive"
+        leaders = [
+            {"instrument_id": str(x["instrument_id"]), "code": str(x["symbol"]), "name": str(x["display_name"])}
+            for x in (ep.get("tech_hw_leaders") or [])[:5]
+        ]
+        tot_yi = float(ep["total_amount_yuan"]) / 1e8 if ep.get("total_amount_yuan") else 0.0
+        headline = (
+            f"宽基ETF信号：{ep['signal_label']}（成交 {tot_yi:.1f}亿 / {ep.get('volume_ratio') or '—'}x，"
+            f"科技硬件超额 {ep.get('tech_hw_excess_pct') or '—'}%）"
+        )
+        for p in principals:
+            with conn.transaction():
+                if emit_smart_signal_alert(
+                    conn,
+                    p,
+                    dedup_key=f"smart:etf-pulse:{sess}:{sig_code}",
+                    tier=tier,
+                    headline=headline,
+                    category="etf_hardware_pulse",
+                    direction=direction,
+                    reason=str(ep.get("action_hint") or ""),
+                    verification_note=str(ep.get("empirical_note") or ""),
+                    trigger_key=f"etf_pulse:{sig_code}",
+                    release_id=rid,
+                    instruments=leaders,
+                    industries=["电子信息", "电子器件", "仪器仪表"],
+                    now=now,
+                ):
+                    raised += 1
+                    details.append(f"etf_pulse:{sig_code}")
+
+    # 2. Market regime 20d NAV curve gate risk alert
+    if regime.get("curve_gate_active"):
+        headline = f"市场风控闸门激活：{regime['label']}（建议仓位上限 {regime['recommended_exposure_pct']}）"
+        for p in principals:
+            with conn.transaction():
+                if emit_smart_signal_alert(
+                    conn,
+                    p,
+                    dedup_key=f"smart:regime-gate:{sess}:{regime['code']}",
+                    tier="P1",
+                    headline=headline,
+                    category="regime_gate",
+                    direction="negative",
+                    reason=str(regime.get("summary") or ""),
+                    verification_note="20日净值均线风控闸门或MA20市场宽度跌破警戒线触发，系统已自动调升防御/低波策略权重。",
+                    trigger_key=f"regime_gate:{regime['code']}",
+                    release_id=rid,
+                    now=now,
+                ):
+                    raised += 1
+                    details.append(f"regime_gate:{regime['code']}")
+
+    # 3. Watchlist + Top-Pick entry-zone & stop-loss breach evaluation
+    try:
+        sc = LS.get_live_screener(conn, lake, track="composite", preset="all", limit=30, now=now)
+        items = sc.get("items") or []
+    except Exception as exc:
+        logging.getLogger(__name__).warning("smart alert screener evaluation failed: %s", exc)
+        items = []
+
+    stop_hits = [it for it in items if it.get("entry_zone_status") == "below_stop"][:3]
+    zone_hits = [
+        it for it in items
+        if it.get("entry_zone_status") == "in_zone"
+        and it.get("ensemble_score") is not None
+        and float(it["ensemble_score"]) >= 72.0
+    ][:3]
+
+    for it in stop_hits:
+        inst_ref = [{"instrument_id": str(it["instrument_id"]), "code": str(it["symbol"]), "name": str(it["display_name"])}]
+        headline = f"止损预警：{it['display_name']}({it['symbol']}) 现价 {it['live_price']} 跌破 ATR 止损线 {it['stop_loss']}"
+        for p in principals:
+            with conn.transaction():
+                if emit_smart_signal_alert(
+                    conn,
+                    p,
+                    dedup_key=f"smart:stop:{sess}:{it['instrument_id']}",
+                    tier="P0",
+                    headline=headline,
+                    category="stop_loss_breach",
+                    direction="negative",
+                    reason=f"实时价格 {it['live_price']} 低于风控止损线 {it['stop_loss']}，请复核仓位与止损纪律。",
+                    verification_note="来自全市场60s快照与Nexus ATR风控模型实时交叉核对。",
+                    trigger_key="stop_loss_breach",
+                    release_id=rid,
+                    instruments=inst_ref,
+                    industries=[str(it.get("sector_name") or it.get("sector_node") or "")] if it.get("sector_node") else [],
+                    now=now,
+                ):
+                    raised += 1
+                    details.append(f"stop:{it['symbol']}")
+
+    for it in zone_hits:
+        inst_ref = [{"instrument_id": str(it["instrument_id"]), "code": str(it["symbol"]), "name": str(it["display_name"])}]
+        headline = f"低吸触达：{it['display_name']}({it['symbol']}) 现价 {it['live_price']} 进入低吸区 [{it['entry_low']}~{it['entry_high']}]"
+        for p in principals:
+            with conn.transaction():
+                if emit_smart_signal_alert(
+                    conn,
+                    p,
+                    dedup_key=f"smart:entry:{sess}:{it['instrument_id']}",
+                    tier="P2",
+                    headline=headline,
+                    category="entry_zone_hit",
+                    direction="positive",
+                    reason=f"正交综合得分 {it['ensemble_score']}（{it['voter_support_count']}/{it['total_active_voters']} 策略共振），当前价格落入低吸计划区间。",
+                    verification_note="不构成自动下单，请结合当前仓位上限与大盘体制复核。",
+                    trigger_key="entry_zone_hit",
+                    release_id=rid,
+                    instruments=inst_ref,
+                    industries=[str(it.get("sector_name") or it.get("sector_node") or "")] if it.get("sector_node") else [],
+                    now=now,
+                ):
+                    raised += 1
+                    details.append(f"entry:{it['symbol']}")
+
+    return {"raised": raised, "details": details, "session_date": sess}
+
+
+def resolve_alerts(
+    conn: psycopg.Connection,
+    principal: UUID,
+    *,
+    alert_ids: Sequence[UUID] | None = None,
+    resolve_all_open: bool = False,
+    resolution_note: str = "已人工复核处理",
+    now: datetime | None = None,
+) -> dict:
+    """Mark one, several, or all open alerts for ``principal`` as resolved by attaching an immutable outcome artifact."""
+    now = now or ops_service.now_utc()
+    if resolve_all_open:
+        rows = conn.execute(
+            "SELECT alert_id FROM notification.alert_intent WHERE principal_id=%s AND outcome_artifact IS NULL",
+            (principal,),
+        ).fetchall()
+        targets = [r["alert_id"] for r in rows]
+    else:
+        ids = list(alert_ids or [])
+        if not ids:
+            return {"resolved_count": 0, "alert_ids": []}
+        rows = conn.execute(
+            "SELECT alert_id FROM notification.alert_intent"
+            " WHERE principal_id=%s AND alert_id = ANY(%s) AND outcome_artifact IS NULL",
+            (principal, ids),
+        ).fetchall()
+        targets = [r["alert_id"] for r in rows]
+
+    if not targets:
+        return {"resolved_count": 0, "alert_ids": []}
+
+    resolved: list[str] = []
+    with conn.transaction():
+        for aid in targets:
+            art = ops_service.put_artifact(
+                conn,
+                kind="alert-outcome",
+                contract_id=EVIDENCE_CONTRACT,
+                schema_version=EVIDENCE_VERSION,
+                body={
+                    "status": "resolved",
+                    "resolution_note": resolution_note,
+                    "resolved_at": now.isoformat(),
+                    "resolved_by": str(principal),
+                },
+                owner=principal,
+            )
+            cur = conn.execute(
+                "UPDATE notification.alert_intent SET outcome_artifact=%s"
+                " WHERE alert_id=%s AND principal_id=%s AND outcome_artifact IS NULL",
+                (art["ref"], aid, principal),
+            )
+            if cur.rowcount == 1:
+                resolved.append(str(aid))
+    return {"resolved_count": len(resolved), "alert_ids": resolved}

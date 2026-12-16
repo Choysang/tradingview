@@ -13,6 +13,7 @@ import { ops } from '../../../api/ops';
 import type { Strategy } from '../../../api/types';
 import { Badge, MissingText } from '../../../components/Badges';
 import { EmptyState, ErrorState, Loading, SectionTitle } from '../../../components/States';
+import { handleTabListKeyDown } from '../../../lib/a11y';
 import { FactorSeriesPanel } from '../../bf/fillr/FactorSeriesPanel';
 import { RegimeHeatmapView } from '../../bf/research/RegimeHeatmap';
 import { extB, isNotReady, type AnalogNeighbor, type ScreenAst } from './api';
@@ -27,8 +28,8 @@ export function LabPage() {
   return (
     <div className="page extb">
       <SectionTitle title="因子与形态" hint="形态、因子、相似情景都建立在同一套共享特征（按可得时点读取）之上。这里的数字是研究描述，不是预测、也不是已验证的盈利能力。" />
-      <div className="segmented" role="tablist">
-        {TABS.map(([k, l]) => <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{l}</button>)}
+      <div className="segmented" role="tablist" onKeyDown={handleTabListKeyDown}>
+        {TABS.map(([k, l]) => <button key={k} role="tab" aria-selected={tab === k} tabIndex={tab === k ? 0 : -1} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{l}</button>)}
       </div>
       {tab === 'patterns' && <Patterns />}
       {tab === 'factors' && <Factors />}

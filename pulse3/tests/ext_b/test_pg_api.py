@@ -131,6 +131,10 @@ def test_run_is_owner_scoped_cursor_bound_and_csv_exports_whole_run(client, conn
     r = client.get("/v1/x/query-screen-run", params={"screen_run_id": rid, "page": PAGE(3)})
     cur = r.json()["data"]["page"]["next_cursor"]
     assert cur and r.json()["data"]["page"]["snapshot_hash"]
+    for pos in (-1, 0, True, 1.5, "3", 2**40):
+        forged = json.dumps({**json.loads(cur), "pos": pos})
+        rejected = client.get("/v1/x/query-screen-run", params={"screen_run_id": rid, "page": PAGE(3, forged)})
+        assert rejected.status_code == 409 and rejected.json()["error"]["code"] == "CURSOR_EXPIRED"
     bad = json.dumps({**json.loads(cur), "hash": "f" * 64})
     r = client.get("/v1/x/query-screen-run", params={"screen_run_id": rid, "page": PAGE(3, bad)})
     assert r.status_code == 409 and r.json()["error"]["code"] == "CURSOR_EXPIRED"
@@ -176,9 +180,16 @@ def test_save_screen_cas_owner_and_listing(client, conn):
     assert len(mine) == 1 and mine[0]["screen_version"] == 2 and mine[0]["display_name"] == "改名"      # restorable from the server, latest only
     bad_ast = {**body, "idempotency_key": "s5", "screen_id": str(uuid.uuid4()), "ast": {**ast, "allowed_field_catalog_version": "x"}}
     assert client.post("/v1/x/save-screen", json=bad_ast, headers=H("s5")).status_code == 400
-    r1 = client.get("/v1/x/list-saved-screens", params={"page": PAGE(1)})
-    if r1.json()["data"]["page"]["next_cursor"]:
-        bad = json.dumps({**json.loads(r1.json()["data"]["page"]["next_cursor"]), "snap": "0" * 64})
+    other = {**body, "idempotency_key": "s6", "screen_id": str(uuid.uuid4()), "display_name": "第二份"}
+    assert client.post("/v1/x/save-screen", json=other, headers=H("s6")).status_code == 200
+    r1 = client.get("/v1/x/list-saved-screens", params={"page": PAGE(1)}).json()["data"]
+    cur = r1["page"]["next_cursor"]
+    assert cur and r1["screens"][0]["screen_id"] == other["screen_id"]
+    r2 = client.get("/v1/x/list-saved-screens", params={"page": PAGE(1, cur)}).json()["data"]
+    assert r2["screens"] == mine and r2["screens"][0]["ast"] == ast
+    assert r1["page"]["snapshot_hash"] == r2["page"]["snapshot_hash"]
+    for change in ({"snap": "0" * 64}, {"off": -1}, {"off": False}, {"off": 1.5}, {"off": 2**40}):
+        bad = json.dumps({**json.loads(cur), **change})
         assert client.get("/v1/x/list-saved-screens", params={"page": PAGE(1, bad)}).status_code == 409
 
 

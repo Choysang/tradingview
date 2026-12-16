@@ -7,6 +7,7 @@
 import { useInfiniteQuery, useQueries, useQuery } from '@tanstack/react-query';
 import { useMemo, useState } from 'react';
 import { Badge } from '../../../components/Badges';
+import { ScrollableTable } from '../../../components/ScrollableTable';
 import { EmptyState, ErrorState, Loading, SectionTitle } from '../../../components/States';
 import { HORIZONS, horizonByKey } from '../../../config';
 import { fmtTime, shortId } from '../../../lib/format';
@@ -84,7 +85,7 @@ export function TrackRecordPage() {
               <div className="small muted">{live.length} 期；少于 {MIN_SAMPLE} 期不下结论</div>
             </div>
           </div>
-          <table className="table ea-track">
+          <ScrollableTable className="table ea-track" aria-label="榜单历史战绩">
             <thead><tr><th>决策时间</th><th>发布版本</th><th>状态</th><th>前 N 平均超额（扣成本）</th><th>命中率（按机会数）</th><th>机会 / 可评估</th><th>未入选组描述收益</th><th>记录类型</th></tr></thead>
             <tbody>
               {entries.map((e) => {
@@ -105,7 +106,7 @@ export function TrackRecordPage() {
                 );
               })}
             </tbody>
-          </table>
+          </ScrollableTable>
           {hist.hasNextPage && <button className="btn" disabled={hist.isFetchingNextPage} onClick={() => void hist.fetchNextPage()}>加载更早的榜单</button>}
           <details className="small card">
             <summary>评价口径</summary>

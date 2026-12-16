@@ -21,6 +21,8 @@ Not covered: net-of-cost statistics, benchmark-relative returns, sector rankings
 from __future__ import annotations
 
 import json
+import threading
+import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -163,18 +165,54 @@ def monitor(svc: DataService, *, as_of: datetime, slot: str = B.SLOT_KEY) -> dic
 
 
 # ---- read model ------------------------------------------------------------------------------------------------------------------
+_CAL_LOCK = threading.Lock()
+_CAL_CACHE: dict[tuple, tuple[float, list[tuple[date, int]]]] = {}
+_CAL_TTL = 45.0
+
+
+from pulse.domain.common import db_identity as _db_id
+
+
+def _bar_day_counts(conn: psycopg.Connection, since: date, until: date, as_of: datetime, *, use_cache: bool) -> list[tuple[date, int]]:
+    """Single scan of ``market.bar_projection`` over ``[since, until]`` returning ``[(trade_date, n_instruments)]``."""
+    key = (_db_id(conn), since, until, as_of.isoformat()[:16])
+    now_mono = time.monotonic()
+    if use_cache:
+        with _CAL_LOCK:
+            hit = _CAL_CACHE.get(key)
+            if hit is not None and now_mono - hit[0] <= _CAL_TTL:
+                return hit[1]
+    rows = conn.execute(
+        "SELECT trade_date, count(DISTINCT instrument_id) n FROM market.bar_projection WHERE timeframe='1d' AND is_final AND available_at <= %s"
+        " AND trade_date >= %s AND trade_date <= %s GROUP BY trade_date ORDER BY trade_date",
+        (as_of, since, until),
+    ).fetchall()
+    out = [(r["trade_date"], int(r["n"])) for r in rows]
+    if use_cache:
+        with _CAL_LOCK:
+            if len(_CAL_CACHE) > 32:
+                _CAL_CACHE.clear()
+            _CAL_CACHE[key] = (now_mono, out)
+    return out
+
+
+def _sessions_after_from_counts(day_counts: Sequence[tuple[date, int]], session: date | None) -> int | None:
+    if session is None:
+        return None
+    window = [x for x in day_counts if x[0] >= session - timedelta(days=7)]
+    if not window:
+        return None
+    counts = sorted(n for _, n in window)
+    full = [d for d, n in window if n >= 0.5 * counts[len(counts) // 2]]
+    return F.sessions_after(full, session)
+
+
 def _sessions_after(conn: psycopg.Connection, session: date | None, as_of: datetime) -> int | None:
     """Observed sessions after ``session`` using the same 'at least half the usual instrument count' rule as the monitor."""
     if session is None:
         return None
-    rows = conn.execute(
-        "SELECT trade_date, count(DISTINCT instrument_id) n FROM market.bar_projection WHERE timeframe='1d' AND is_final AND available_at <= %s"
-        " AND trade_date >= %s AND trade_date <= %s GROUP BY trade_date ORDER BY trade_date", (as_of, session - timedelta(days=7), as_of.astimezone(B.CST).date())).fetchall()
-    if not rows:
-        return None
-    counts = sorted(r["n"] for r in rows)
-    full = [r["trade_date"] for r in rows if r["n"] >= 0.5 * counts[len(counts) // 2]]
-    return F.sessions_after(full, session)
+    day_counts = _bar_day_counts(conn, session - timedelta(days=7), as_of.astimezone(B.CST).date(), as_of, use_cache=False)
+    return _sessions_after_from_counts(day_counts, session)
 
 
 def _latest_bar_day(conn: psycopg.Connection, decision_as_of: datetime, as_of: datetime) -> date | None:
@@ -187,11 +225,26 @@ def _latest_bar_day(conn: psycopg.Connection, decision_as_of: datetime, as_of: d
 def read_rows(conn: psycopg.Connection, lake: LakeStore, *, slot: str = B.SLOT_KEY, release_id: uuid.UUID | None = None,
               limit_releases: int = 30, as_of: datetime | None = None) -> list[dict]:
     """One wire row per (published release, market horizon): stored result, or ``pending`` with the progress (never 0)."""
+    use_cache = as_of is None
     now = as_of or datetime.now(timezone.utc)
     rankings = _slot_rankings(conn, slot, now, release_id=release_id, limit_releases=limit_releases)
     got = stored_rows(conn, lake, [r["ranking_id"] for r in rankings])
-    out = []
     session_cache: dict[uuid.UUID, date | None] = {}
+    pending_sessions: list[date] = []
+    for r in rankings:
+        if str(r["ranking_id"]) in got:
+            continue
+        if r["release_id"] not in session_cache:
+            session_cache[r["release_id"]] = MT.release_session_date(conn, lake, r["release_id"]) or _latest_bar_day(conn, r["decision_as_of"], now)
+        s = session_cache[r["release_id"]]
+        if s is not None:
+            pending_sessions.append(s)
+    # Single range query across all pending releases instead of N full scans of market.bar_projection
+    day_counts = (
+        _bar_day_counts(conn, min(pending_sessions) - timedelta(days=7), now.astimezone(B.CST).date(), now, use_cache=use_cache)
+        if pending_sessions else []
+    )
+    out = []
     after_cache: dict[date | None, int | None] = {}
     for r in rankings:
         base = {"release_id": r["release_id"], "ranking_id": r["ranking_id"], "horizon_id": r["horizon_id"],
@@ -205,11 +258,9 @@ def read_rows(conn: psycopg.Connection, lake: LakeStore, *, slot: str = B.SLOT_K
                                                "universe_median_gross", "top_decile_excess", "missing_reason", "record_kind")},
                         "evaluated_at": hit["evaluated_at"], "snapshot_id": hit["snapshot_id"]})
             continue
-        if r["release_id"] not in session_cache:
-            session_cache[r["release_id"]] = MT.release_session_date(conn, lake, r["release_id"]) or _latest_bar_day(conn, r["decision_as_of"], now)
         sess = session_cache[r["release_id"]]
         if sess not in after_cache:
-            after_cache[sess] = _sessions_after(conn, sess, now)
+            after_cache[sess] = _sessions_after_from_counts(day_counts, sess)
         after = after_cache[sess]
         reason = ("DECISION_SESSION_NOT_OBSERVED" if after is None
                   else "AWAITING_MONITOR_RUN" if after >= base["horizon_sessions"] else "HORIZON_NOT_REACHED")

@@ -13,6 +13,7 @@ import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import type { BarWindow, CanonicalBar } from '../../../api/types';
 import { Badge, MissingText } from '../../../components/Badges';
+import { handleTabListKeyDown } from '../../../lib/a11y';
 import { WatchStar } from '../../../components/Lists';
 import { MetaStrip } from '../../../components/MetaStrip';
 import { type ChartLine, PriceChart } from '../../../components/PriceChart';
@@ -22,6 +23,7 @@ import type { ReleaseCtx } from '../../../hooks/useRelease';
 import { useTheme } from '../../../hooks/useTheme';
 import { toChartNumber } from '../../../lib/decimal';
 import { fmtMoney, fmtTime } from '../../../lib/format';
+import { StockDeepDivePanel } from '../live/StockDeepDivePanel';
 import {
   type CrumbleRiskLevel,
   fmtVal,
@@ -37,12 +39,12 @@ import './nexus.css';
 
 const TF_NAME: Record<string, string> = { '1d': '日线', '1w': '周线', '1mo': '月线', '1y': '年线' };
 const PIVOT_NAME: Record<PivotLevelSet['method'], string> = {
-  traditional: 'Traditional 传统',
-  classic: 'Classic 经典',
-  fibonacci: 'Fibonacci 斐波那契',
-  camarilla: 'Camarilla 日内反转',
-  woodie: 'Woodie 收盘加权',
-  demark: 'DeMark 条件枢轴',
+  traditional: '传统支撑阻力',
+  classic: '经典支撑阻力',
+  fibonacci: '黄金分割位',
+  camarilla: '日内反转位',
+  woodie: '收盘加权位',
+  demark: '条件预测位',
 };
 
 const SEAT_CATEGORY_BADGE: Record<string, { label: string; tone: 'good' | 'warn' | 'bad' | 'neutral' }> = {
@@ -173,22 +175,22 @@ export function NexusActionSummaryCard({ pro }: { pro: NexusStockProAnalysis }) 
   return (
     <section className="card" aria-label="Nexus综合买卖点与持有计划">
       <SectionTitle
-        title="Nexus 多维综合买卖点与持有计划"
+        title="多维综合买卖点与持有计划"
         hint={pro.price_basis_note}
         right={(
           <div className="chips">
             <Badge tone={vMeta.tone}>{vMeta.label}</Badge>
             <Badge tone="neutral">综合评分 {fmtVal(ap.composite_score)}</Badge>
-            {pro.cached_in_postgres && <Badge tone="good" title={`cache_key=${pro.cache_key_hash.slice(0, 12)}`}>PG工作台缓存命中</Badge>}
+            {pro.cached_in_postgres && <Badge tone="good" title={`cache_key=${pro.cache_key_hash.slice(0, 12)}`}>数据库缓存已命中</Badge>}
           </div>
         )}
       />
 
       <dl className="nx-price-strip">
         <div><dt>低吸买入区间</dt><dd>{fmtVal(ap.entry_low)} ~ {fmtVal(ap.entry_high)}</dd></div>
-        <div><dt>硬性风控止损(1.8ATR)</dt><dd className="nx-down">{fmtVal(ap.stop_loss)}</dd></div>
-        <div><dt>第一目标止盈(TP1)</dt><dd className="nx-up">{fmtVal(ap.target_1)}</dd></div>
-        <div><dt>第二目标止盈(TP2)</dt><dd className="nx-up">{fmtVal(ap.target_2)}</dd></div>
+        <div><dt>硬性风控止损价</dt><dd className="nx-down">{fmtVal(ap.stop_loss)}</dd></div>
+        <div><dt>第一目标止盈价</dt><dd className="nx-up">{fmtVal(ap.target_1)}</dd></div>
+        <div><dt>第二目标止盈价</dt><dd className="nx-up">{fmtVal(ap.target_2)}</dd></div>
         <div><dt>建议持有计划</dt><dd>{ap.holding_sessions}</dd></div>
         <div><dt>单票仓位上限</dt><dd>{ap.max_position_pct}</dd></div>
       </dl>
@@ -269,12 +271,22 @@ export function NexusTvProSection({ pro }: { pro: NexusStockProAnalysis }) {
       />
 
       {/* Multi-timeframe rating cards */}
-      <div className="nx-grid-4">
-        {pro.multi_timeframe_ratings.map((rt) => (
-          <div
+      <div className="nx-grid-4" role="tablist" aria-label="多周期技术评级切换" onKeyDown={handleTabListKeyDown}>
+        {pro.multi_timeframe_ratings.map((rt) => {
+          const isSelected = rt.timeframe === selectedTf;
+          return (
+          <button
             key={rt.timeframe}
-            className="nx-gauge-box"
-            style={{ outline: rt.timeframe === selectedTf ? '2px solid var(--accent)' : 'none', cursor: 'pointer' }}
+            type="button"
+            role="tab"
+            aria-selected={isSelected}
+            tabIndex={isSelected ? 0 : -1}
+            className={`nx-gauge-box${isSelected ? ' is-selected' : ''}`}
+            style={{
+              cursor: 'pointer',
+              textAlign: 'left',
+              width: '100%',
+            }}
             onClick={() => setSelectedTf(rt.timeframe)}
           >
             <div className="nx-pick-head">
@@ -287,8 +299,9 @@ export function NexusTvProSection({ pro }: { pro: NexusStockProAnalysis }) {
             <div className="small muted">
               买 {rt.summary.buy_count} · 中 {rt.summary.neutral_count} · 卖 {rt.summary.sell_count}（样本 {rt.bar_count} 根{rt.last_bar_date ? ` · ${rt.last_bar_date}` : ''}）
             </div>
-          </div>
-        ))}
+          </button>
+          );
+        })}
       </div>
 
       {/* Pro Structural Signals Strip */}
@@ -818,6 +831,7 @@ export function NexusFallbackStockWorkbench({
         )}
       </section>
 
+      <StockDeepDivePanel instrumentId={pro.instrument_id} />
       <NexusActionSummaryCard pro={pro} />
       <NexusTvProSection pro={pro} />
       <NexusExecutionSection instrumentId={pro.instrument_id} releaseId={pro.release_id} initialPro={pro} />

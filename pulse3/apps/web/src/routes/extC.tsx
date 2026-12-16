@@ -1,10 +1,11 @@
-/** Extension pages owned by work group C (PEX cards). Each entry adds one route and one nav item. */
-import type { ReactElement } from 'react';
-import { AlertsPage } from '../pages/ext/c/AlertsPage';
-import { BooksPage } from '../pages/ext/c/BooksPage';
-import { CalendarPage } from '../pages/ext/c/CalendarPage';
-import { HealthPage } from '../pages/ext/c/HealthPage';
-import { SeatsPage } from '../pages/ext/c/SeatsPage';
+/** Extension pages owned by work group C (PEX cards). Lazy-loaded per route. */
+import { lazy, type ReactElement } from 'react';
+
+const AlertsPage = lazy(() => import('../pages/ext/c/AlertsPage').then((m) => ({ default: m.AlertsPage })));
+const BooksPage = lazy(() => import('../pages/ext/c/BooksPage').then((m) => ({ default: m.BooksPage })));
+const CalendarPage = lazy(() => import('../pages/ext/c/CalendarPage').then((m) => ({ default: m.CalendarPage })));
+const HealthPage = lazy(() => import('../pages/ext/c/HealthPage').then((m) => ({ default: m.HealthPage })));
+const SeatsPage = lazy(() => import('../pages/ext/c/SeatsPage').then((m) => ({ default: m.SeatsPage })));
 
 export interface ExtRoute {
   path: string;

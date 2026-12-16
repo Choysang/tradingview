@@ -6,62 +6,25 @@
  * Conventions decided by the backend: GET -> each request field is a query param (objects/arrays as JSON text,
  * null/undefined omitted); POST -> JSON body plus the Idempotency-Key header.
  */
-import { ApiError, newIdempotencyKey } from '../../../api/client';
-import type { Envelope, ErrorBody, ResponseMeta } from '../../../api/types';
-import { API_ORIGIN } from '../../../config';
+import { ApiError } from '../../../api/client';
+import { encodeQuery, encodeQueryValue, extRequest, type QueryParams } from '../../../api/extHttp';
+import type { Envelope } from '../../../api/types';
 import type { ArtifactData, ArtifactRef, JobRun } from './types';
 
 /** All-zero UUID = 「latest snapshot」 for snapshot_id inputs. */
 export const ZERO_UUID = '00000000-0000-0000-0000-000000000000';
 
-export type Params = Record<string, unknown>;
+export type Params = QueryParams;
+export { encodeQuery, encodeQueryValue };
 
-/** Encode one query value: strings/numbers/booleans as plain text, objects/arrays as JSON text. */
-export function encodeQueryValue(v: unknown): string {
-  return typeof v === 'object' ? JSON.stringify(v) : String(v);
-}
-
-export function encodeQuery(params: Params): string {
-  const sp = new URLSearchParams();
-  for (const [k, v] of Object.entries(params)) {
-    if (v === undefined || v === null) continue;
-    sp.append(k, encodeQueryValue(v));
-  }
-  return sp.toString();
-}
-
-type ErrBody = { error?: ErrorBody; meta?: ResponseMeta } | null;
-const asErrBody = (b: unknown): ErrBody => (typeof b === 'object' && b !== null ? (b as ErrBody) : null);
-
-interface RequestInit2 { query?: Params; body?: unknown; idempotencyKey?: string; signal?: AbortSignal }
-
-async function request<T>(method: 'GET' | 'POST', path: string, init: RequestInit2, prefix = '/v1/x/'): Promise<Envelope<T>> {
-  const qs = init.query ? encodeQuery(init.query) : '';
-  const url = `${API_ORIGIN}${prefix}${path}${qs ? `?${qs}` : ''}`;
-  const headers: Record<string, string> = { Accept: 'application/json' };
-  if (method === 'POST') {
-    headers['Content-Type'] = 'application/json';
-    headers['Idempotency-Key'] = init.idempotencyKey ?? newIdempotencyKey();
-  }
-  let res: Response;
-  try {
-    res = await fetch(url, { method, headers, credentials: 'same-origin', body: method === 'POST' ? JSON.stringify(init.body ?? {}) : undefined, signal: init.signal });
-  } catch (e) {
-    if (e instanceof DOMException && e.name === 'AbortError') throw e;
-    throw new ApiError(0, null, '网络不可用或服务无响应');
-  }
-  let body: unknown = null;
-  try { body = await res.json(); } catch { body = null; }
-  if (!res.ok) throw new ApiError(res.status, asErrBody(body));
-  if (typeof body !== 'object' || body === null || !('data' in body)) throw new ApiError(res.status, null, '服务返回了无法识别的内容');
-  return body as Envelope<T>;
-}
-
-export const extGet = <T>(path: string, query?: Params, signal?: AbortSignal): Promise<Envelope<T>> => request<T>('GET', path, { query, signal });
-export const extPost = <T>(path: string, body: unknown, idempotencyKey?: string): Promise<Envelope<T>> => request<T>('POST', path, { body, idempotencyKey });
+export const extGet = <T>(path: string, query?: Params, signal?: AbortSignal): Promise<Envelope<T>> =>
+  extRequest<T>('GET', `/v1/x/${path}`, { query, signal });
+export const extPost = <T>(path: string, body: unknown, idempotencyKey?: string): Promise<Envelope<T>> =>
+  extRequest<T>('POST', `/v1/x/${path}`, { body, idempotencyKey, withIdempotency: true });
 
 /** Core-API job run (getJobRun, GET /v1/jobs/{id}); the receipt's poll_operation_id points here. */
-export const getJobRun = (id: string, signal?: AbortSignal): Promise<Envelope<JobRun>> => request<JobRun>('GET', encodeURIComponent(id), { signal }, '/v1/jobs/');
+export const getJobRun = (id: string, signal?: AbortSignal): Promise<Envelope<JobRun>> =>
+  extRequest<JobRun>('GET', `/v1/jobs/${encodeURIComponent(id)}`, { signal });
 
 export async function fetchArtifact(ref: ArtifactRef | string, signal?: AbortSignal): Promise<Envelope<ArtifactData>> {
   return extGet<ArtifactData>('c/artifact', { ref: typeof ref === 'string' ? ref : ref.ref }, signal);

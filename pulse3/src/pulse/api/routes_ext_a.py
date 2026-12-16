@@ -14,11 +14,12 @@ or from another epoch yields one ``reset`` event (``resync_required: true``) and
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from typing import Any
 
@@ -30,9 +31,10 @@ from pulse.adapters.lake import LakeStore
 from pulse.adapters.postgres import decision_repo, market_repo
 from pulse.adapters.postgres.outbox import PgOutbox, decode_cursor, encode_cursor, stream_name_for, to_update_page
 from pulse.api import deps
-from pulse.api.auth import principal
+from pulse.api.auth import PRIVATE_READ_HEADERS, principal, require_account_read
 from pulse.api.deps import conn_dep
 from pulse.api.envelope import ApiError, meta, respond_ext
+from pulse.api.request_validation import check_params, check_request, query_value
 from pulse.application import bindings as B
 from pulse.application import market_today_service as MT
 from pulse.application.ports.delivery import PollResult
@@ -54,40 +56,27 @@ def lake() -> LakeStore:
 # --------------------------------------------------------------------------------------------------------
 # request handling
 # --------------------------------------------------------------------------------------------------------
-def _coerce(raw: Any) -> Any:
-    if isinstance(raw, list):
-        return [_coerce(x) for x in raw]
-    if isinstance(raw, str) and raw[:1] in ("{", "["):
-        try:
-            return json.loads(raw)
-        except ValueError as e:
-            raise ApiError(400, "INVALID_CONTRACT", "对象参数不是合法 JSON") from e
-    return raw
 
 
 def params_of(op: str, request: Request) -> dict[str, Any]:
     """Query string -> ``<op>Request`` (checked against the extension contract)."""
-    props = contracts._load("extension.schema.json")["$defs"][f"{op}Request"]["properties"]
+    props = contracts.schema(contracts.EXT_ID)["$defs"][f"{op}Request"]["properties"]
     q = request.query_params
-    unknown = sorted(set(q) - set(props))
-    if unknown:
-        raise ApiError(400, "INVALID_CONTRACT", "未知参数: " + ", ".join(unknown),
-                       field_errors=[{"path": "/" + u, "code": "unknown_parameter", "message": "不在请求合同中"} for u in unknown])
+    check_params(request, props)
     out: dict[str, Any] = {}
     for name in props:
         vals = q.getlist(name)
         if not vals or vals == [""]:
             continue
-        if len(vals) > 1 or name.endswith("_ids"):             # repeated parameter or one JSON array: both give one flat list
-            out[name] = [x for v in vals for x in (lambda c: c if isinstance(c, list) else [c])(_coerce(v))]
+        if len(vals) > 1 or name.endswith("_ids"):
+            values = []
+            for raw in vals:
+                value = query_value(raw)
+                values.extend(value if isinstance(value, list) else [value])
+            out[name] = values
         else:
-            out[name] = _coerce(vals[0])
-    try:
-        contracts.check(f"{op}Request", out, contracts.EXT_ID)
-    except contracts.ContractViolation as e:
-        raise ApiError(400, "INVALID_CONTRACT", "请求参数不符合合同",
-                       field_errors=[{"path": x.split(":", 1)[0] or "/", "code": "invalid", "message": x.split(":", 1)[-1].strip()[:200]}
-                                     for x in e.errors[:10]]) from e
+            out[name] = query_value(vals[0])
+    check_request(f"{op}Request", out, contracts.EXT_ID, "请求参数不符合合同")
     return out
 
 
@@ -133,7 +122,7 @@ def query_market_today(request: Request, conn=Depends(conn_dep)):
     p = params_of("queryMarketToday", request)
     row = public_release(conn, p["release_id"])
     account_id = p.get("account_id")
-    pid = principal(request) if account_id else None        # an account overlay requires an authenticated principal
+    pid = require_account_read(request, conn, uuid.UUID(account_id)) if account_id else None
     lk = lake()
     got = MT.market_today(conn, lk, row["release_id"])
     overlays: list[dict] = []
@@ -161,7 +150,7 @@ def query_market_today(request: Request, conn=Depends(conn_dep)):
     m = release_meta(conn, row, quality=got["quality"], coverage=None if sent is None else sent["coverage"], warnings=warnings,
                      refs=[] if got["snapshot"] is None else [snap_ref(got["snapshot"])])
     data = {"release": release_wire(conn, row), "state": got["state"], "overlays": overlays, "capability_gaps": got["capability_gaps"]}
-    headers = ({"Cache-Control": "private, no-store", "Vary": "Cookie"} if account_id else {"Cache-Control": "public, max-age=10", "Vary": "Cookie"})
+    headers = (PRIVATE_READ_HEADERS if account_id else {"Cache-Control": "public, max-age=10", "Vary": "Cookie"})
     resp = respond_ext("queryMarketToday", data, m)
     resp.headers.update(headers)
     return resp
@@ -310,15 +299,28 @@ def _cursor_arg(request: Request, query_cursor: str | None) -> str | None:
     return request.headers.get("last-event-id") or query_cursor or None       # a reconnecting browser's header wins
 
 
-def stream_events(stream_name: str, cursor: str | None, render, *, event: str) -> Iterator[str]:
-    """Poll the shared outbox log and write SSE frames. ``render(delivered) -> payload | None`` (None = not for this stream)."""
+def _poll_outbox(stream_name: str, cur: str | None) -> PollResult:
+    with deps.pool().connection() as c:
+        return PgOutbox(c).poll(stream_name, cur)
+
+
+async def stream_events(
+    stream_name: str,
+    cursor: str | None,
+    render,
+    *,
+    event: str,
+    request: Request | None = None,
+) -> AsyncIterator[str]:
+    """Poll the shared outbox log and write SSE frames asynchronously without holding threadpool workers."""
     max_seconds, poll_seconds = _settings()
     start = last_ping = time.monotonic()
     yield "retry: 3000\n\n"
     cur, seen = cursor, {}
     while time.monotonic() - start < max_seconds:
-        with deps.pool().connection() as c:
-            res = PgOutbox(c).poll(stream_name, cur)
+        if request is not None and await request.is_disconnected():
+            return
+        res = await asyncio.to_thread(_poll_outbox, stream_name, cur)
         if res.reset_required:
             reason = "NO_CURSOR" if cur is None else "CURSOR_EXPIRED"
             yield f": reason={reason}\n"                    # strict data object below; the reason travels as an SSE comment
@@ -339,10 +341,10 @@ def stream_events(stream_name: str, cursor: str | None, render, *, event: str) -
         if time.monotonic() - last_ping >= KEEPALIVE_SECONDS:
             yield ": keepalive\n\n"
             last_ping = time.monotonic()
-        time.sleep(poll_seconds)
+        await asyncio.sleep(poll_seconds)
 
 
-def _sse_response(gen: Iterator[str]) -> StreamingResponse:
+def _sse_response(gen: AsyncIterator[str]) -> StreamingResponse:
     return StreamingResponse(gen, media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no", "Connection": "keep-alive"})
 
@@ -358,7 +360,7 @@ def _preflight(stream_name: str, cursor: str | None) -> None:
 
 
 @router.get("/stream-registered-updates")
-def stream_registered_updates(request: Request):
+async def stream_registered_updates(request: Request):
     """PEX16: the pollUpdates log as Server-Sent Events. Phase 1 carries only the four registered 3.0.0 event types."""
     p = params_of("streamRegisteredUpdates", request)
     sc = p["scope"]
@@ -382,7 +384,7 @@ def stream_registered_updates(request: Request):
         contracts.check("StreamEnvelope", contracts.to_wire(env), contracts.EXT_ID)
         return env
 
-    return _sse_response(stream_events(stream, cursor, render, event="update"))
+    return _sse_response(stream_events(stream, cursor, render, event="update", request=request))
 
 
 # --------------------------------------------------------------------------------------------------------
@@ -425,7 +427,7 @@ def market_tape(cursor: str | None = None, recent: int = 100, conn=Depends(conn_
 
 
 @router.get("/a/market-tape/stream")
-def market_tape_stream(request: Request, cursor: str | None = None):
+async def market_tape_stream(request: Request, cursor: str | None = None):
     stream = _tape_stream()
     cur = _cursor_arg(request, cursor)
     _preflight(stream, cur)
@@ -433,4 +435,4 @@ def market_tape_stream(request: Request, cursor: str | None = None):
     def render(e, res):
         return _tape_item(e) if e.event_type == "market.tape.event" else None
 
-    return _sse_response(stream_events(stream, cur, render, event="tape"))
+    return _sse_response(stream_events(stream, cur, render, event="tape", request=request))

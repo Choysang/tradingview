@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -160,21 +161,54 @@ class ResponsesClient:
     def __init__(self, key: str, *, url: str = URL, transport: httpx.BaseTransport | None = None, timeout: float = CALL_TIMEOUT_S):
         self.__key = key
         self._url, self._transport, self._timeout = url, transport, timeout
+        self._lock = threading.Lock()
+        self._client: httpx.Client | None = None
 
     def __repr__(self) -> str:
         return f"ResponsesClient(url={self._url!r})"
 
-    def ask(self, prompt: str, *, model: str, effort: str, system: str, max_output_tokens: int | None = None, service_tier: str | None = None) -> Reply:
+    def __enter__(self) -> ResponsesClient:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def _get_client(self) -> httpx.Client:
+        with self._lock:
+            if self._client is None or self._client.is_closed:
+                self._client = httpx.Client(transport=self._transport, timeout=self._timeout)
+            return self._client
+
+    def close(self) -> None:
+        with self._lock:
+            c = self._client
+            self._client = None
+        if c is not None and not c.is_closed:
+            c.close()
+
+    def ask(
+        self,
+        prompt: str,
+        *,
+        model: str,
+        effort: str,
+        system: str,
+        max_output_tokens: int | None = None,
+        service_tier: str | None = None,
+        enable_web_search: bool = True,
+    ) -> Reply:
         require_allowed(model)                                         # before any request is built: a model outside PULSE_LLM_ALLOWED_MODELS raises ModelNotAllowed here
-        body = {"model": model, "input": prompt, "instructions": system, "reasoning": {"effort": effort}, "tools": TOOLS}
+        body: dict = {"model": model, "input": prompt, "instructions": system, "reasoning": {"effort": effort}}
+        if enable_web_search:
+            body["tools"] = TOOLS
         if service_tier is not None:                                   # absent = the vendor's default tier
             body["service_tier"] = service_tier
         if max_output_tokens is not None:                              # counts reasoning tokens too: a bound on what one call can cost
             body["max_output_tokens"] = max_output_tokens
         t0 = time.monotonic()
         try:
-            with httpx.Client(transport=self._transport, timeout=self._timeout) as c:
-                r = c.post(self._url, json=body, headers={"Authorization": f"Bearer {self.__key}"})
+            c = self._get_client()
+            r = c.post(self._url, json=body, headers={"Authorization": f"Bearer {self.__key}"})
         except httpx.TimeoutException:
             raise CallFailed("timeout") from None
         except httpx.HTTPError as exc:                               # the message of a transport error may quote the URL or headers: the class name only

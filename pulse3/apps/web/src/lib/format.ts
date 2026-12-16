@@ -57,6 +57,22 @@ export function fmtMoney(v: string | null | undefined): string {
   return `${neg ? '-' : ''}${i.replace(/\B(?=(\d{3})+(?!\d))/g, ',')}.${f}`;
 }
 
+export function fmtWanYuan(v: number | string | null | undefined, missing = '—'): string {
+  if (v == null || v === '') return missing;
+  const n = typeof v === 'number' ? v : Number(v);
+  if (!Number.isFinite(n)) return missing;
+  const abs = Math.abs(n);
+  if (abs >= 1e8) return `${(n / 1e8).toFixed(2)} 亿`;
+  return `${(n / 1e4).toFixed(0)} 万`;
+}
+
+export function fmtSignedPct(v: number | string | null | undefined, digits = 2, missing = '—'): string {
+  if (v == null || v === '') return missing;
+  const n = typeof v === 'number' ? v : Number(v);
+  if (!Number.isFinite(n)) return missing;
+  return `${n > 0 ? '+' : ''}${n.toFixed(digits)}%`;
+}
+
 export function shortId(id: string | null | undefined): string {
   return id ? id.slice(0, 8) : '—';
 }

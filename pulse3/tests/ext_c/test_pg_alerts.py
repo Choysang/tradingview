@@ -189,11 +189,11 @@ def test_api_save_rule_idempotent_and_list_alerts(make_api, conn, principal, wor
     assert r.status_code == 200, r.text
     alerts = r.json()["data"]["alerts"]
     assert len(alerts) == 1 and alerts[0]["delivery_states"] == ["in_app:confirmed"]
-    art = api.c.get("/v1/x/c/artifact", params={"ref": alerts[0]["evidence_artifact"]["ref"]}, cookies=api._cookies()).json()["data"]
+    art = api.c.get("/v1/x/c/artifact", params={"ref": alerts[0]["evidence_artifact"]["ref"]}, headers=api.session_headers()).json()["data"]
     assert art["body"]["tier"] == "P0" and art["body"]["headline"] == "持仓股被立案"
     # another user sees nothing and cannot read the artifact
     stranger = uuid.uuid4()
     api2 = make_api(principal, stranger).as_(stranger)
     assert api2.get("list-user-alerts", window=win, page={"limit": 10}).json()["data"]["alerts"] == []
-    assert api2.c.get("/v1/x/c/artifact", params={"ref": alerts[0]["evidence_artifact"]["ref"]}, cookies=api2._cookies()).status_code == 404
+    assert api2.c.get("/v1/x/c/artifact", params={"ref": alerts[0]["evidence_artifact"]["ref"]}, headers=api2.session_headers()).status_code == 404
     assert api.c.get("/v1/x/list-user-alerts", params={"window": "{}"}).status_code == 403            # no session

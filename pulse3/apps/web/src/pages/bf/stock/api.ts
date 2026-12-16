@@ -5,9 +5,8 @@
  * query values are omitted. Types mirror `backfill_stock.schema.json` (kept by hand: the generated client knows only
  * the 31 core operations).
  */
-import { ApiError } from '../../../api/client';
-import type { Envelope, ErrorBody, ResponseMeta } from '../../../api/types';
-import { API_ORIGIN } from '../../../config';
+import { extRequest } from '../../../api/extHttp';
+import type { Envelope } from '../../../api/types';
 
 export type IndicatorSet = 'ma' | 'ema' | 'boll' | 'macd' | 'kdj' | 'rsi';
 export type SubPaneId = 'macd' | 'kdj' | 'rsi';
@@ -36,8 +35,6 @@ export interface StockStats {
   price_basis: 'raw' | 'forward_adjusted' | 'backward_adjusted'; bars_snapshot_id: string | null; last_trade_date: string | null; fields: StatField[];
 }
 
-type ErrBody = { error?: ErrorBody; meta?: ResponseMeta } | null;
-
 export interface IndicatorRequest { instrument_id: string; release_id: string | null; timeframe: string; adjustment: string; set: IndicatorSet[] }
 
 export function indicatorQuery(q: IndicatorRequest): string {
@@ -46,26 +43,9 @@ export function indicatorQuery(q: IndicatorRequest): string {
   return sp.toString();
 }
 
-async function get<T>(path: string, qs: string, signal?: AbortSignal): Promise<Envelope<T>> {
-  let res: Response;
-  try {
-    res = await fetch(`${API_ORIGIN}/v1/x/bf/stock/${path}?${qs}`, { headers: { Accept: 'application/json' }, credentials: 'same-origin', signal });
-  } catch (e) {
-    if (e instanceof DOMException && e.name === 'AbortError') throw e;
-    throw new ApiError(0, null, '网络不可用或服务无响应');
-  }
-  let body: unknown = null;
-  try { body = await res.json(); } catch { body = null; }
-  if (!res.ok) throw new ApiError(res.status, typeof body === 'object' && body !== null ? (body as ErrBody) : null);
-  if (typeof body !== 'object' || body === null || !('data' in body)) throw new ApiError(res.status, null, '服务返回了无法识别的内容');
-  return body as Envelope<T>;
-}
-
 export const bfStock = {
-  indicators: (q: IndicatorRequest, signal?: AbortSignal) => get<StockIndicators>('indicators', indicatorQuery(q), signal),
-  stats: (instrument_id: string, release_id: string | null, signal?: AbortSignal) => {
-    const sp = new URLSearchParams({ instrument_id });
-    if (release_id) sp.set('release_id', release_id);
-    return get<StockStats>('stats', sp.toString(), signal);
-  },
+  indicators: (q: IndicatorRequest, signal?: AbortSignal): Promise<Envelope<StockIndicators>> =>
+    extRequest<StockIndicators>('GET', `/v1/x/bf/stock/indicators?${indicatorQuery(q)}`, { signal }),
+  stats: (instrument_id: string, release_id: string | null, signal?: AbortSignal): Promise<Envelope<StockStats>> =>
+    extRequest<StockStats>('GET', '/v1/x/bf/stock/stats', { query: { instrument_id, release_id }, omitEmpty: true, signal }),
 };

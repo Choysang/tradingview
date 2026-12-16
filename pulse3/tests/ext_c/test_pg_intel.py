@@ -72,12 +72,12 @@ def test_event_links_resolve_stocks_point_in_time(make_api, conn, principal):
     key = f"link-{uuid.uuid4().hex[:6]}"
     CS.ingest_observations(conn, [obs(key, name="第十五届半导体大会")], available_at=datetime(2026, 11, 1, tzinfo=UTC))
     cid = CE.event_id("cal-test", key)
-    links = lambda asof: api.c.get("/v1/x/c/calendar-links", params={"calendar_event_id": str(cid), "decision_as_of": utc_z(asof)}, cookies=api._cookies()).json()["data"]["links"]   # noqa: E731
+    links = lambda asof: api.c.get("/v1/x/c/calendar-links", params={"calendar_event_id": str(cid), "decision_as_of": utc_z(asof)}, headers=api.session_headers()).json()["data"]["links"]   # noqa: E731
     assert [l["industry_name"] for l in links(datetime(2026, 12, 1, tzinfo=UTC))] == ["电子器件"]
     assert iid and str(iid) in {i["instrument_id"] for i in links(datetime(2026, 12, 1, tzinfo=UTC))[0]["instruments"]}
     assert str(iid) not in {i["instrument_id"] for i in links(datetime(2026, 11, 10, tzinfo=UTC))[0]["instruments"]}        # membership did not exist yet
     assert links(datetime(2026, 10, 1, tzinfo=UTC)) == []                                                                   # the event itself was unknown
-    names = api.c.get("/v1/x/c/calendar-names", params={"ids": str(cid)}, cookies=api._cookies()).json()["data"]["names"]
+    names = api.c.get("/v1/x/c/calendar-names", params={"ids": str(cid)}, headers=api.session_headers()).json()["data"]["names"]
     assert names[str(cid)]["name"] == "第十五届半导体大会"
     macro = f"m-{uuid.uuid4().hex[:6]}"
     CS.ingest_observations(conn, [obs(macro, category="macro_release", name="半导体销售额")], available_at=datetime(2026, 11, 1, tzinfo=UTC))
@@ -188,7 +188,7 @@ def test_seat_profile_is_conditional_on_disclosure_has_a_sample_floor_and_nets_i
     assert r.status_code == 200, r.text
     d = r.json()["data"]
     assert d["sample_count"] == 3 and any("样本不足" in l for l in d["limitations"])
-    body = api.c.get("/v1/x/c/artifact", params={"ref": d["profile"]["ref"]}, cookies=api._cookies()).json()["data"]["body"]
+    body = api.c.get("/v1/x/c/artifact", params={"ref": d["profile"]["ref"]}, headers=api.session_headers()).json()["data"]["body"]
     mean = [m for m in body["metrics"] if m["name"] == "net_buy_forward_1d_mean_return.single_day"][0]
     assert mean["value"] is None and mean["missing_reason"] == "insufficient_sample" and mean["sample_count"] == 3          # not a fake 0 return
     assert api.get("query-seat-profile", **{**req, "policy_version": "mystery"}).status_code == 400
@@ -201,7 +201,7 @@ def test_seat_profile_is_conditional_on_disclosure_has_a_sample_floor_and_nets_i
     extra_net_neg = days[30]
     S.seat_report(conn, inst, extra_net_neg, [("buy", 1, "席", Decimal("100"), seat2), ("sell", 1, "席", Decimal("300"), seat2)], available_at=datetime.combine(extra_net_neg, datetime.min.time(), UTC) + timedelta(hours=10))
     r2 = api.get("query-seat-profile", **{**req, "seat_id": seat2}).json()["data"]
-    body2 = api.c.get("/v1/x/c/artifact", params={"ref": r2["profile"]["ref"]}, cookies=api._cookies()).json()["data"]["body"]
+    body2 = api.c.get("/v1/x/c/artifact", params={"ref": r2["profile"]["ref"]}, headers=api.session_headers()).json()["data"]["body"]
     m1 = [m for m in body2["metrics"] if m["name"] == "net_buy_forward_1d_mean_return.single_day"][0]
     expected = [Decimal("10") + Decimal("0.1") * (days.index(d_) + 1 + 1) for d_ in few(12)]
     entries = [Decimal("10") + Decimal("0.1") * (days.index(d_) + 1) for d_ in few(12)]

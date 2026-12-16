@@ -21,7 +21,11 @@ Not covered: Decimal-exact variants, intraday session resets.
 """
 from __future__ import annotations
 
+from collections import deque
+import math
 from typing import Sequence
+
+import numpy as np
 
 Series = Sequence["float | None"]
 
@@ -29,12 +33,28 @@ Series = Sequence["float | None"]
 def ma(values: Series, n: int) -> list[float | None]:
     if n < 1:
         raise ValueError("n must be >= 1")
-    out: list[float | None] = [None] * len(values)
-    for i in range(n - 1, len(values)):
-        w = values[i - n + 1:i + 1]
-        if any(v is None for v in w):
-            continue
-        out[i] = sum(w) / n  # type: ignore[arg-type]
+    size = len(values)
+    out: list[float | None] = [None] * size
+    if size < n:
+        return out
+    isfinite = math.isfinite
+    if n == 1:
+        for i, v in enumerate(values):
+            if v is not None:
+                fv = float(v)
+                if isfinite(fv):
+                    out[i] = fv
+        return out
+    arr = np.array([np.nan if v is None else float(v) for v in values], dtype=np.float64)
+    if not np.isfinite(arr).all():
+        arr[~np.isfinite(arr)] = np.nan
+    means = np.lib.stride_tricks.sliding_window_view(arr, n).mean(axis=1)
+    valid = np.isfinite(means)
+    m_list = means.tolist()
+    offset = n - 1
+    for idx in np.flatnonzero(valid):
+        j = int(idx)
+        out[j + offset] = m_list[j]
     return out
 
 
@@ -137,14 +157,22 @@ def atr(high: Series, low: Series, close: Series, n: int = 14) -> list[float | N
 
 def volume_ratio(volume: Series, n: int = 5) -> list[float | None]:
     """volume_t / mean(volume over the n sessions BEFORE t); None when that mean is 0 or any input is None."""
-    out: list[float | None] = [None] * len(volume)
-    for i in range(n, len(volume)):
-        w, v = volume[i - n:i], volume[i]
-        if v is None or any(x is None for x in w):
-            continue
-        mean = sum(w) / n  # type: ignore[arg-type]
-        if mean > 0:
-            out[i] = v / mean
+    if n < 1:
+        raise ValueError("n must be >= 1")
+    size = len(volume)
+    out: list[float | None] = [None] * size
+    if size <= n:
+        return out
+    arr = np.array([np.nan if v is None else float(v) for v in volume], dtype=np.float64)
+    if not np.isfinite(arr).all():
+        arr[~np.isfinite(arr)] = np.nan
+    prev_means = np.lib.stride_tricks.sliding_window_view(arr[:-1], n).mean(axis=1)
+    cur = arr[n:]
+    valid = np.isfinite(prev_means) & (prev_means > 0.0) & np.isfinite(cur)
+    ratios = np.where(valid, cur / np.where(valid, prev_means, 1.0), np.nan).tolist()
+    for idx in np.flatnonzero(valid):
+        j = int(idx)
+        out[j + n] = ratios[j]
     return out
 
 
@@ -167,34 +195,82 @@ def boll(close: Series, n: int = 20, k: float = 2.0) -> dict[str, list[float | N
     """Bollinger bands: mid = SMA(n); upper/lower = mid +- k * population standard deviation (as 通达信 STD)."""
     if n < 2:
         raise ValueError("n must be >= 2")
-    mid: list[float | None] = [None] * len(close)
-    up: list[float | None] = [None] * len(close)
-    lo: list[float | None] = [None] * len(close)
-    for i in range(n - 1, len(close)):
-        w = close[i - n + 1:i + 1]
-        if any(v is None for v in w):
-            continue
-        m = sum(w) / n  # type: ignore[arg-type]
-        sd = (sum((v - m) ** 2 for v in w) / n) ** 0.5  # type: ignore[operator]
-        mid[i], up[i], lo[i] = m, m + k * sd, m - k * sd
+    size = len(close)
+    mid: list[float | None] = [None] * size
+    up: list[float | None] = [None] * size
+    lo: list[float | None] = [None] * size
+    if size < n:
+        return {"mid": mid, "upper": up, "lower": lo}
+    arr = np.array([np.nan if v is None else float(v) for v in close], dtype=np.float64)
+    wins = np.lib.stride_tricks.sliding_window_view(arr, n)
+    means = wins.mean(axis=1)
+    stds = wins.std(axis=1, ddof=0)
+    up_v = means + k * stds
+    lo_v = means - k * stds
+    valid = ~np.isnan(means)
+    m_list = means.tolist()
+    u_list = up_v.tolist()
+    l_list = lo_v.tolist()
+    offset = n - 1
+    for idx in np.flatnonzero(valid):
+        j = int(idx)
+        pos = j + offset
+        mid[pos] = m_list[j]
+        up[pos] = u_list[j]
+        lo[pos] = l_list[j]
     return {"mid": mid, "upper": up, "lower": lo}
 
 
 def kdj(high: Series, low: Series, close: Series, n: int = 9) -> dict[str, list[float | None]]:
     """KDJ(n,3,3): RSV over n bars; K=2/3*K'+1/3*RSV, D=2/3*D'+1/3*K, J=3K-2D; K and D are seeded at 50 on the
     first valid bar (index n-1) and the recursion RESETS to that seed after any missing input."""
+    if n < 1:
+        raise ValueError("n must be >= 1")
     size = len(close)
     kk: list[float | None] = [None] * size
     dd: list[float | None] = [None] * size
     jj: list[float | None] = [None] * size
+    if size < n:
+        return {"k": kk, "d": dd, "j": jj}
     k = d = 50.0
-    for i in range(n - 1, size):
-        hw, lw, c = high[i - n + 1:i + 1], low[i - n + 1:i + 1], close[i]
-        if c is None or any(v is None for v in hw) or any(v is None for v in lw):
+    max_q: deque[tuple[int, float]] = deque()
+    min_q: deque[tuple[int, float]] = deque()
+    run = 0
+    isfinite = math.isfinite
+    for i in range(size):
+        hi, lo_v, c = high[i], low[i], close[i]
+        if hi is None or lo_v is None:
+            max_q.clear()
+            min_q.clear()
+            run = 0
             k = d = 50.0
             continue
-        top, bottom = max(hw), min(lw)  # type: ignore[type-var]
-        rsv = 50.0 if top == bottom else (c - bottom) / (top - bottom) * 100.0
+        fhi = float(hi)
+        flo = float(lo_v)
+        if not (isfinite(fhi) and isfinite(flo)):
+            max_q.clear()
+            min_q.clear()
+            run = 0
+            k = d = 50.0
+            continue
+        run += 1
+        while max_q and max_q[-1][1] <= fhi:
+            max_q.pop()
+        max_q.append((i, fhi))
+        if max_q[0][0] <= i - n:
+            max_q.popleft()
+        while min_q and min_q[-1][1] >= flo:
+            min_q.pop()
+        min_q.append((i, flo))
+        if min_q[0][0] <= i - n:
+            min_q.popleft()
+        if i < n - 1:
+            continue
+        if c is None or run < n or not isfinite(float(c)):
+            k = d = 50.0
+            continue
+        top, bottom = max_q[0][1], min_q[0][1]
+        rsv = 50.0 if top == bottom else (float(c) - bottom) / (top - bottom) * 100.0
         k = 2.0 / 3.0 * k + rsv / 3.0
         d = 2.0 / 3.0 * d + k / 3.0
         kk[i], dd[i], jj[i] = k, d, 3.0 * k - 2.0 * d
@@ -213,35 +289,82 @@ def roc(values: Series, n: int) -> list[float | None]:
 
 
 def hhv(values: Series, n: int) -> list[float | None]:
-    """Highest value of the last n bars including the current one."""
-    out: list[float | None] = [None] * len(values)
-    for i in range(n - 1, len(values)):
-        w = values[i - n + 1:i + 1]
-        if all(v is not None for v in w):
-            out[i] = max(w)  # type: ignore[type-var]
+    """Highest value of the last n bars including the current one (O(L) monotonic deque)."""
+    size = len(values)
+    out: list[float | None] = [None] * size
+    if size < n or n < 1:
+        return out
+    dq: deque[tuple[int, float]] = deque()
+    run = 0
+    isfinite = math.isfinite
+    for i, v in enumerate(values):
+        if v is None:
+            dq.clear()
+            run = 0
+            continue
+        fv = float(v)
+        if not isfinite(fv):
+            dq.clear()
+            run = 0
+            continue
+        run += 1
+        while dq and dq[-1][1] <= fv:
+            dq.pop()
+        dq.append((i, fv))
+        if dq[0][0] <= i - n:
+            dq.popleft()
+        if run >= n:
+            out[i] = dq[0][1]
     return out
 
 
 def llv(values: Series, n: int) -> list[float | None]:
-    """Lowest value of the last n bars including the current one."""
-    out: list[float | None] = [None] * len(values)
-    for i in range(n - 1, len(values)):
-        w = values[i - n + 1:i + 1]
-        if all(v is not None for v in w):
-            out[i] = min(w)  # type: ignore[type-var]
+    """Lowest value of the last n bars including the current one (O(L) monotonic deque)."""
+    size = len(values)
+    out: list[float | None] = [None] * size
+    if size < n or n < 1:
+        return out
+    dq: deque[tuple[int, float]] = deque()
+    run = 0
+    isfinite = math.isfinite
+    for i, v in enumerate(values):
+        if v is None:
+            dq.clear()
+            run = 0
+            continue
+        fv = float(v)
+        if not isfinite(fv):
+            dq.clear()
+            run = 0
+            continue
+        run += 1
+        while dq and dq[-1][1] >= fv:
+            dq.pop()
+        dq.append((i, fv))
+        if dq[0][0] <= i - n:
+            dq.popleft()
+        if run >= n:
+            out[i] = dq[0][1]
     return out
 
 
 def ret_std(close: Series, n: int) -> list[float | None]:
     """Sample standard deviation (ddof=1) of the n simple daily returns ending at t."""
+    size = len(close)
+    out: list[float | None] = [None] * size
+    if size <= n or n < 2:
+        return out
     r = roc(close, 1)
-    out: list[float | None] = [None] * len(close)
-    for i in range(n, len(close)):
-        w = r[i - n + 1:i + 1]
-        if any(v is None for v in w):
-            continue
-        m = sum(w) / n  # type: ignore[arg-type]
-        out[i] = (sum((v - m) ** 2 for v in w) / (n - 1)) ** 0.5  # type: ignore[operator]
+    arr = np.array([np.nan if v is None else float(v) for v in r[1:]], dtype=np.float64)
+    if arr.size < n:
+        return out
+    wins = np.lib.stride_tricks.sliding_window_view(arr, n)
+    stds = wins.std(axis=1, ddof=1)
+    valid = ~np.isnan(stds)
+    s_list = stds.tolist()
+    for idx in np.flatnonzero(valid):
+        j = int(idx)
+        out[j + n] = s_list[j]
     return out
 
 
@@ -290,10 +413,21 @@ def limit_streak(close: Series, limit_pct: float) -> list[float | None]:
 def limit_count(close: Series, limit_pct: float, n: int) -> list[float | None]:
     """Number of limit-up closes among the last n bars (None while any flag in the window is missing)."""
     flags = limit_up_flags(close, limit_pct)
-    out: list[float | None] = [None] * len(close)
-    for i in range(n, len(close)):
-        w = flags[i - n + 1:i + 1]
-        if any(v is None for v in w):
+    size = len(close)
+    out: list[float | None] = [None] * size
+    if size <= n or n < 1:
+        return out
+    run = 0
+    s = 0.0
+    for i, f in enumerate(flags):
+        if f is None:
+            run = 0
+            s = 0.0
             continue
-        out[i] = float(sum(w))  # type: ignore[arg-type]
+        s += f
+        run += 1
+        if run > n:
+            s -= flags[i - n]  # type: ignore[operator]
+        if run >= n and i >= n:
+            out[i] = float(s)
     return out

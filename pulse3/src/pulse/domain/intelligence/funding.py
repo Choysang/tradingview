@@ -23,6 +23,9 @@ CST = ZoneInfo("Asia/Shanghai")
 NAMESPACE = "eastmoney.fund_flow"
 METHODOLOGY_ID = "eastmoney-software-order-size-class"
 METHODOLOGY_VERSION = "observed-20261111"  # the vendor publishes no version; this is the observation epoch of the mapping
+SINA_NAMESPACE = "sina.fund_flow"
+SINA_METHODOLOGY_ID = "sina-moneyflow-order-tier"
+SINA_METHODOLOGY_VERSION = "observed-20261128"
 FINAL_AFTER = time(16, 0)
 
 AMOUNT_METRICS = {"main_net": "main_net_inflow", "small_net": "small_net_inflow", "medium_net": "medium_net_inflow",
@@ -107,4 +110,17 @@ def observations_from_days(days: tuple[FundFlowDay, ...], code: str) -> list[Fun
             unit = "CNY" if col in AMOUNT_METRICS else "percent"
             out.append(FundingObs("eastmoney", NAMESPACE, name, METHODOLOGY_ID, METHODOLOGY_VERSION, "provider_derived",
                                   "platform_order_size_class_net", d.values[col], unit, ws, we, code))
+    return out
+
+
+def observations_from_sina_days(days: tuple[FundFlowDay, ...], code: str) -> list[FundingObs]:
+    """Emit Sina MoneyFlow observations under a strictly distinct namespace & methodology (never mixed with Eastmoney)."""
+    out = []
+    sina_cols = {**AMOUNT_METRICS, "main_ratio": "main_net_inflow_ratio"}
+    for d in days:
+        ws, we = day_window(d.trade_date)
+        for col, name in sina_cols.items():
+            unit = "CNY" if col in AMOUNT_METRICS else "percent"
+            out.append(FundingObs("sina", SINA_NAMESPACE, name, SINA_METHODOLOGY_ID, SINA_METHODOLOGY_VERSION, "provider_derived",
+                                  "platform_order_size_class_net", d.values.get(col), unit, ws, we, code))
     return out

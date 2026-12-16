@@ -1,5 +1,4 @@
 /* Extension C pages. Uses the global tokens from styles.css; only adds what the shared sheet lacks. */
-.table-wrap { overflow-x: auto; }
 .json-pre { background: var(--surface-2); padding: 8px 10px; border-radius: 6px; overflow: auto; max-height: 280px; font-size: 0.78rem; }
 .tier-group { display: flex; flex-direction: column; gap: 8px; }
 .tier-group > h3 { margin-bottom: 0; }

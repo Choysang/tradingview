@@ -418,7 +418,7 @@ class IntradayRecorder:
         return self._last_flush is None or (self.svc.clock() - self._last_flush).total_seconds() >= self.flush_seconds
 
     # ---- run ----------------------------------------------------------------------------------------------------------------
-    def run(self, codes: list[str], day: date, until: time, *, cycle_seconds: float = 60.0, flush_every: int = 10) -> Summary:
+    def run(self, codes: list[str], day: date, until: time, *, cycle_seconds: float = 60.0, flush_every: int = 1) -> Summary:
         self.s = s = Summary(f"intraday-record {day} until {until}")
         self.day, self._until, self.codes = day, until, sorted(c for c in codes if symbol_of(c))
         self.cfg = replace(self.cfg, full_every=int(cycle_seconds))

@@ -11,8 +11,10 @@ import { Link } from 'react-router-dom';
 import { ops } from '../../../api/ops';
 import type { Evaluation, Strategy } from '../../../api/types';
 import { Badge, GradeBadge, MissingText } from '../../../components/Badges';
+import { ScrollableTable } from '../../../components/ScrollableTable';
 import { EmptyState, ErrorState, Loading, SectionTitle } from '../../../components/States';
 import { useToast } from '../../../components/Toast';
+import { handleTabListKeyDown } from '../../../lib/a11y';
 import { BoardCells, BoardDetail, BoardHead, usePlaybookBoard } from '../../bf/fillr/BoardCells';
 import { CustomRunPanel } from '../../bf/fillr/CustomRunForm';
 import type { BoardItem } from '../../bf/fillr/api';
@@ -33,10 +35,10 @@ export function PlaybooksPage() {
   return (
     <div className="page extb">
       <SectionTitle title="战法库" hint="52 个战法都只是「已登记 · 未检验」的定义：旧站的回测数字不沿用。要获得状态，必须经过统一实验路径（封存评价上下文 + 执行内核回放 + 用户费用口径及 2 倍/3 倍压力 + 基准）。" />
-      <div className="segmented" role="tablist">
-        <button role="tab" aria-selected={tab === 'library'} className={tab === 'library' ? 'on' : ''} onClick={() => setTab('library')}>战法库</button>
-        <button role="tab" aria-selected={tab === 'custom'} className={tab === 'custom' ? 'on' : ''} onClick={() => setTab('custom')}>自定义回测</button>
-        <button role="tab" aria-selected={tab === 'tactics'} className={tab === 'tactics' ? 'on' : ''} onClick={() => setTab('tactics')}>卖法与做T回放</button>
+      <div className="segmented" role="tablist" onKeyDown={handleTabListKeyDown}>
+        <button role="tab" aria-selected={tab === 'library'} tabIndex={tab === 'library' ? 0 : -1} className={tab === 'library' ? 'on' : ''} onClick={() => setTab('library')}>战法库</button>
+        <button role="tab" aria-selected={tab === 'custom'} tabIndex={tab === 'custom' ? 0 : -1} className={tab === 'custom' ? 'on' : ''} onClick={() => setTab('custom')}>自定义回测</button>
+        <button role="tab" aria-selected={tab === 'tactics'} tabIndex={tab === 'tactics' ? 0 : -1} className={tab === 'tactics' ? 'on' : ''} onClick={() => setTab('tactics')}>卖法与做T回放</button>
       </div>
       {tab === 'library' ? <Library /> : tab === 'custom' ? <CustomRunPanel /> : <Tactics />}
     </div>
@@ -71,7 +73,7 @@ function Library() {
       {reg.isSuccess && byPlaybook.size === 0 && <EmptyState>登记库里还没有战法定义：先运行 <code>uv run python -m pulse.workers.research ext-b-register</code>。</EmptyState>}
       {boardQ.isError && <ErrorState error={boardQ.error} what="战法适配度" onRetry={() => boardQ.refetch()} />}
       {board && <p className="muted small">适配度 / 判定由服务器从已保存的回放计算（样本外 = 验证时段）：已评估 {board.counts.evaluated}，未回测 {board.counts.not_run}，缺数据 {board.counts.unavailable}，失败 {board.counts.failed}。当前环境：{board.regime_now.available ? `趋势 ${board.regime_now.trend ?? '缺失'} · 情绪 ${board.regime_now.sentiment ?? '缺失'}` : `缺失（${board.regime_now.reason}）`}。</p>}
-      <table className="table playbooks">
+      <ScrollableTable className="table playbooks" aria-label="战法列表">
         <thead><tr><th>战法</th><th>类别</th><th>周期</th><th>持有</th><th>证据</th><BoardHead /><th>数据</th><th /></tr></thead>
         <tbody>
           {list.map((p) => {
@@ -82,7 +84,7 @@ function Library() {
             );
           })}
         </tbody>
-      </table>
+      </ScrollableTable>
     </>
   );
 }

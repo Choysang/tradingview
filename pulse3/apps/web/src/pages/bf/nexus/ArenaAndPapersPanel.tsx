@@ -7,6 +7,7 @@ import { useQuery } from '@tanstack/react-query';
 import { Badge } from '../../../components/Badges';
 import { EmptyState, ErrorState, Loading, SectionTitle } from '../../../components/States';
 import { fmtTime } from '../../../lib/format';
+import { plainEvalSource } from '../../../lib/plainChinese';
 import {
   DISCOVERED_GATE_TEXT,
   fmtVal,
@@ -46,60 +47,61 @@ export function SwissArenaView() {
 
   const d = q.data.data;
   const champions = d.strategies.filter((s) => s.is_cluster_champion);
+  const empiricalCount = d.strategies.filter((s) => s.evaluation_source === 'unified_backtest_engine').length;
 
   return (
-    <section aria-label="瑞士轮策略天梯与多维分类路由">
+    <section aria-label="策略实证赛马天梯与批量对比">
       <div className="nx-banner">
         <div>
-          <b>赛季 {d.season_id} · 瑞士轮优胜劣汰闭环（已完成 {d.rounds_completed} 轮 · 评估 {d.sessions_evaluated} 个交易日）</b>
+          <b>全量战法实证赛马天梯（已完成 {d.rounds_completed} 轮两两对决 · 实测 {d.sessions_evaluated} 个交易日）</b>
           <div className="small muted">
-            纳管策略 <b>{d.total_strategies}</b> 套 · 正交聚类簇 <b>{d.orthogonal_clusters}</b> 个 · 记账基准 <span className="mono">{d.benchmark_standard.standard_id}</span> · 评估来源 <span className="mono">{d.evaluation_basis}</span>
+            参评战法 <b>{d.total_strategies}</b> 套（其中真实历史回测 <b>{empiricalCount}</b> 套，涵盖选股、盘中做T、宽基轮动与反量化防带崩） · 去重分组 <b>{d.orthogonal_clusters}</b> 类 · 评估方式：{plainEvalSource(d.evaluation_basis)}
           </div>
-          <div className="small muted">验证协议：<span className="mono">{d.benchmark_standard.validation_protocol}</span></div>
+          <div className="small muted">统一扣费规则：次日开盘成交 + 涨跌停不可成交模拟 + 印花税与佣金滑点全额扣除</div>
         </div>
-        <Badge tone="good">Glicko-2 保守下界 (μ - 2φ) + RAM 保底分配</Badge>
+        <Badge tone="good">保守战力下界评分 + 分散保底分仓</Badge>
       </div>
 
       {/* Multi-dimensional Taxonomy Filter Router */}
       <div className="filters" style={{ marginTop: 10 }}>
         <label className="select-label">
-          决策层级 (Layer)
+          适用场景
           <select value={layer} onChange={(e) => setLayer(e.target.value)} aria-label="决策层级">
-            <option value="">全部层级</option>
+            <option value="">全部场景</option>
             {Object.entries(LAYER_TEXT).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
           </select>
         </label>
         <label className="select-label">
-          持仓期限 (Horizon)
+          持股周期
           <select value={horizonBucket} onChange={(e) => setHorizonBucket(e.target.value)} aria-label="持仓期限">
             <option value="">全部周期</option>
             {Object.entries(HORIZON_BUCKET_TEXT).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
           </select>
         </label>
         <label className="select-label">
-          方法流派 (Paradigm)
+          战法流派
           <select value={paradigm} onChange={(e) => setParadigm(e.target.value)} aria-label="方法流派">
             <option value="">全部流派</option>
             {Object.entries(PARADIGM_TEXT).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
           </select>
         </label>
         <label className="select-label">
-          组合角色 (Role)
+          组合定位
           <select value={role} onChange={(e) => setRole(e.target.value)} aria-label="组合角色">
-            <option value="">全部角色</option>
-            <option value="core_alpha">核心进攻 Alpha</option>
-            <option value="defensive_shield">抗回撤防御盾</option>
-            <option value="cost_reducer">持仓做T/网格降本</option>
-            <option value="risk_veto">风控一票否决</option>
-            <option value="exploratory_shadow">影子探索验证</option>
+            <option value="">全部定位</option>
+            <option value="core_alpha">核心进攻选股</option>
+            <option value="defensive_shield">抗跌防御护盾</option>
+            <option value="cost_reducer">盘中做T/网格降本</option>
+            <option value="risk_veto">防雷与防带崩否决</option>
+            <option value="exploratory_shadow">模拟盘观察验证</option>
           </select>
         </label>
       </div>
 
       {/* Orthogonal Cluster Champions (derived from strategies.filter(is_cluster_champion)) */}
-      <h3>正交相关性簇冠军（|Corr| &lt; 0.70 入选实盘合成 · {champions.length} 席）</h3>
+      <h3>各思路分组胜出主力战法（同质战法自动去重，只留每组最强 · 共 {champions.length} 套）</h3>
       {champions.length === 0 ? (
-        <EmptyState>当前筛选条件未命中正交簇冠军。</EmptyState>
+        <EmptyState>当前筛选条件未命中胜出主力战法。</EmptyState>
       ) : (
         <div className="nx-grid-3">
           {champions.slice(0, 6).map((c) => (
@@ -107,14 +109,14 @@ export function SwissArenaView() {
               <div className="nx-pick-head">
                 <b>{c.display_name}</b>
                 <Badge tone="good">
-                  权重 {(Number(c.ensemble_weight) * 100).toFixed(1)}%（RAM保底 {(Number(c.ram_floor_weight) * 100).toFixed(1)}%）
+                  话语权 {(Number(c.ensemble_weight) * 100).toFixed(1)}%（保底 {(Number(c.ram_floor_weight) * 100).toFixed(1)}%）
                 </Badge>
               </div>
               <div className="chips">
                 <Badge tone="neutral">{LAYER_TEXT[c.layer] ?? c.layer}</Badge>
                 <Badge tone="neutral">{HORIZON_BUCKET_TEXT[c.horizon_bucket] ?? c.horizon_bucket}</Badge>
-                <Badge tone="neutral">μ-2φ = {c.conservative_score}</Badge>
-                <Badge tone="neutral">净收益 {fmtVal(c.net_return_pct, '%')} · Sharpe {fmtVal(c.sharpe_ratio)}</Badge>
+                <Badge tone="neutral">稳健战力分 {c.conservative_score}</Badge>
+                <Badge tone="neutral">扣费收益 {fmtVal(c.net_return_pct, '%')} · 性价比 {fmtVal(c.sharpe_ratio)}</Badge>
               </div>
               <div className="small muted">{c.summary}</div>
             </div>
@@ -123,21 +125,21 @@ export function SwissArenaView() {
       )}
 
       {/* Full Filtered Strategy Catalog & Real Backtest Metrics Table */}
-      <h3>策略分类路由与天梯真实回测明细（当前筛选 {d.strategies.length} 套）</h3>
+      <h3>全部战法实证对比总表（当前展示 {d.strategies.length} 套）</h3>
       {d.strategies.length === 0 ? (
-        <EmptyState>当前筛选条件下没有匹配的策略。</EmptyState>
+        <EmptyState>当前筛选条件下没有匹配的战法。</EmptyState>
       ) : (
         <div style={{ overflowX: 'auto' }}>
           <table className="table small">
             <thead>
               <tr>
-                <th>策略名称与编码</th>
-                <th>分类标签（层级 / 周期 / 流派）</th>
-                <th>Glicko-2 (μ±φ) / 保守分</th>
-                <th>瑞士轮战绩</th>
-                <th>净收益 / 超额 / Sharpe / 回撤</th>
-                <th>NW-t / CVaR / RRE / PFS</th>
-                <th>权重 · 评估源 · 晋升状态</th>
+                <th>战法名称与核心说明</th>
+                <th>适用分类（场景 / 周期 / 流派）</th>
+                <th>战力分 / 稳健下界</th>
+                <th>赛马胜负</th>
+                <th>扣费收益 / 跑赢大盘 / 性价比 / 最大回撤</th>
+                <th>可信度 / 极端亏损 / 稳健度</th>
+                <th>话语权 · 回测状态 · 晋升等级</th>
               </tr>
             </thead>
             <tbody>
@@ -147,7 +149,6 @@ export function SwissArenaView() {
                   <tr key={s.strategy_code}>
                     <td>
                       <b>{s.display_name}</b>
-                      <div className="mono muted">{s.strategy_code}</div>
                       {s.paper_citation && <div className="muted">{s.paper_citation}</div>}
                     </td>
                     <td>
@@ -157,25 +158,25 @@ export function SwissArenaView() {
                         <Badge tone="neutral">{PARADIGM_TEXT[s.paradigm] ?? s.paradigm}</Badge>
                       </div>
                     </td>
-                    <td className="mono">
-                      <div>{s.glicko_mu} ± {s.glicko_phi}</div>
-                      <b>{s.conservative_score}</b>
+                    <td>
+                      <div>均分 {s.glicko_mu}（波动 ±{s.glicko_phi}）</div>
+                      <b>稳健分 {s.conservative_score}</b>
                     </td>
-                    <td className="mono">{s.swiss_wins}胜 {s.swiss_draws}平 {s.swiss_losses}负</td>
-                    <td className="mono">
-                      <div>净 {fmtVal(s.net_return_pct, '%')} / 超 {fmtVal(s.excess_return_pct, '%')}</div>
-                      <div>SR {fmtVal(s.sharpe_ratio)} / DD {fmtVal(s.max_drawdown_pct, '%')}</div>
+                    <td>{s.swiss_wins}胜 {s.swiss_draws}平 {s.swiss_losses}负</td>
+                    <td>
+                      <div>收益 {fmtVal(s.net_return_pct, '%')} / 超额 {fmtVal(s.excess_return_pct, '%')}</div>
+                      <div>性价比 {fmtVal(s.sharpe_ratio)} / 回撤 {fmtVal(s.max_drawdown_pct, '%')}</div>
                     </td>
-                    <td className="mono">
-                      <div>t={fmtVal(s.nw_t_stat)} · CVaR={fmtVal(s.worst_cvar_pct, '%')}</div>
-                      <div>{fmtVal(s.rre_stability)} / {fmtVal(s.pfs_robustness)}</div>
+                    <td>
+                      <div>显著度 {fmtVal(s.nw_t_stat)} · 极端回撤 {fmtVal(s.worst_cvar_pct, '%')}</div>
+                      <div>排名稳 {fmtVal(s.rre_stability)} / 抗噪 {fmtVal(s.pfs_robustness)}</div>
                     </td>
                     <td>
                       <div className="chips">
                         <Badge tone={tInfo.tone}>{tInfo.label}</Badge>
-                        <Badge tone="neutral">权 {(Number(s.ensemble_weight) * 100).toFixed(1)}% (保底 {(Number(s.ram_floor_weight) * 100).toFixed(1)}%)</Badge>
+                        <Badge tone="neutral">占比 {(Number(s.ensemble_weight) * 100).toFixed(1)}%</Badge>
                       </div>
-                      <div className="mono muted">{s.evaluation_source}</div>
+                      <div className="muted">{plainEvalSource(s.evaluation_source)}</div>
                     </td>
                   </tr>
                 );
@@ -185,20 +186,20 @@ export function SwissArenaView() {
         </div>
       )}
 
-      {/* AlphaPROBE Discovered Candidates Pool */}
-      <h3 style={{ marginTop: 16 }}>AlphaPROBE 自动挖掘与正交门控候选池（{d.discovered_candidates.length} 项）</h3>
+      {/* Auto-Discovered New Strategy Candidates Pool */}
+      <h3 style={{ marginTop: 16 }}>系统自动挖掘的新战法候选与五道质检（共 {d.discovered_candidates.length} 项）</h3>
       {d.discovered_candidates.length === 0 ? (
-        <EmptyState>当前尚无自动挖掘候选策略（运行演化挖掘管线后自动展示入池与淘汰记录）。</EmptyState>
+        <EmptyState>当前尚无自动挖掘新战法（定期演化挖掘运行后会自动展示过关与淘汰明细）。</EmptyState>
       ) : (
         <table className="table small">
           <thead>
             <tr>
-              <th>候选策略</th>
-              <th>父代策略 / DAG深度</th>
-              <th>最大相关度 |Corr|</th>
-              <th>RRE / PFS</th>
-              <th>扣费净 Sharpe / NW-t</th>
-              <th>门控裁决</th>
+              <th>新挖掘战法</th>
+              <th>演进代数</th>
+              <th>与旧战法重合度</th>
+              <th>排名稳健 / 抗干扰</th>
+              <th>扣费性价比 / 可信度</th>
+              <th>质检结果</th>
             </tr>
           </thead>
           <tbody>
@@ -208,12 +209,11 @@ export function SwissArenaView() {
                 <tr key={cand.candidate_id}>
                   <td>
                     <b>{cand.display_name}</b>
-                    <div className="mono muted">{cand.candidate_id}</div>
                   </td>
-                  <td className="mono">{cand.parent_code ?? '根节点'} · 深度 {cand.dag_depth}</td>
-                  <td className="mono">{fmtVal(cand.max_corr_existing)}</td>
-                  <td className="mono">{fmtVal(cand.rre_stability)} / {fmtVal(cand.pfs_robustness)}</td>
-                  <td className="mono">{fmtVal(cand.net_sharpe)} / {fmtVal(cand.nw_t_stat)}</td>
+                  <td>第 {cand.dag_depth} 代衍生</td>
+                  <td>{fmtVal(cand.max_corr_existing)}</td>
+                  <td>{fmtVal(cand.rre_stability)} / {fmtVal(cand.pfs_robustness)}</td>
+                  <td>{fmtVal(cand.net_sharpe)} / {fmtVal(cand.nw_t_stat)}</td>
                   <td><Badge tone={gMeta.tone}>{gMeta.label}</Badge></td>
                 </tr>
               );

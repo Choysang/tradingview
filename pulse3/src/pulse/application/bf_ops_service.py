@@ -113,7 +113,7 @@ def ensure_command_binding(conn: psycopg.Connection, operation_id: str, method: 
     if conn.execute("SELECT 1 FROM core.api_binding WHERE operation_id=%s", (operation_id,)).fetchone():
         return
     sid = contracts.backfill_id("ops")
-    version = contracts._load("backfill_ops.schema.json")["x-contract-version"]
+    version = contracts.schema(contracts.backfill_id("ops"))["x-contract-version"]
     conn.execute("INSERT INTO core.api_binding(operation_id, http_method, path_template, response_contract_id, response_schema_version,"
                  " application_service, read_model, freshness_policy_version) VALUES (%s,%s,%s,%s,%s,%s,'none','backfill-v1') ON CONFLICT (operation_id) DO NOTHING",
                  (operation_id, method, path, sid, version, service))

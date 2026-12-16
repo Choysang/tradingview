@@ -1,8 +1,9 @@
 /* Extension group A pages. Only tokens of the app theme (styles.css) are used, so light and dark follow the app. */
 .ea-page { gap: 12px; }
+.ea-page > p { overflow-wrap: anywhere; }
 .ea-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; }
 .ea-head h3 { margin: 0; }
-.ea-two { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 12px; }
+.ea-two { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 12px; }
 .ea-mood-main { display: flex; align-items: center; gap: 18px; margin: 6px 0 10px; }
 .ea-score { font-size: 3.2rem; line-height: 1; font-weight: 600; min-width: 4.5ch; }
 .ea-word { font-size: 1.4rem; }

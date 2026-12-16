@@ -7,6 +7,7 @@ package). No other module may define a parallel wire shape.
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from functools import lru_cache
@@ -30,13 +31,22 @@ def backfill_id(lane: str) -> str:
     return f"{BACKFILL_PREFIX}{lane}:v1"
 
 
-def backfill_files() -> dict[str, str]:
-    """{schema_id: file name} of every shipped backfill contract."""
-    out = {}
+@lru_cache(maxsize=1)
+def _backfills() -> dict[str, tuple[str, dict[str, Any]]]:
+    docs = {}
     for f in resources.files(__package__).joinpath("data").iterdir():
         if f.name.startswith("backfill_") and f.name.endswith(".schema.json"):
-            out[json.loads(f.read_text(encoding="utf-8"))["$id"]] = f.name
-    return out
+            doc = _load(f.name)
+            sid = doc["$id"]
+            if sid in docs or not sid.startswith(BACKFILL_PREFIX):
+                raise ValueError(f"invalid or duplicate backfill contract id {sid!r} in {f.name}")
+            docs[sid] = (f.name, doc)
+    return docs
+
+
+def backfill_files() -> dict[str, str]:
+    """Return a fresh filename map without exposing the cached index."""
+    return {sid: name for sid, (name, _) in _backfills().items()}
 
 
 def _load(name: str) -> dict[str, Any]:
@@ -65,22 +75,44 @@ def _registry() -> Registry:
         (V3_ID, Resource.from_contents(v3_schema())),
         (SUPPLEMENTAL_ID, Resource.from_contents(_load("supplemental.schema.json"))),
         (EXT_ID, Resource.from_contents(_load("extension.schema.json"))),
-        *[(sid, Resource.from_contents(_load(name))) for sid, name in sorted(backfill_files().items())],
+        *[(sid, Resource.from_contents(doc)) for sid, (_, doc) in _backfills().items()],
     ]
     return Registry().with_resources(resources_)
 
 
-@lru_cache(maxsize=512)
+def schema(schema_id: str) -> dict[str, Any]:
+    """The shared, read-only document used for validation and registration."""
+    return _registry()[schema_id].contents
+
+
+@lru_cache(maxsize=1024)
 def validator(definition: str, schema_id: str = V3_ID) -> Draft202012Validator:
     """Validator for one ``$defs`` entry of a registered contract."""
-    roots = {V3_ID: v3_schema, SUPPLEMENTAL_ID: lambda: _load("supplemental.schema.json"),
-             EXT_ID: lambda: _load("extension.schema.json")}
-    roots.update({sid: (lambda n=name: _load(n)) for sid, name in backfill_files().items()})
-    root = roots[schema_id]()
+    root = schema(schema_id)
     if definition not in root["$defs"]:
         raise KeyError(f"unknown contract definition {definition!r} in {schema_id}")
     ref_schema = {"$ref": f"{schema_id}#/$defs/{definition}"}
     return Draft202012Validator(ref_schema, registry=_registry(), format_checker=FormatChecker())
+
+
+@lru_cache(maxsize=1)
+def _screener_validator() -> Draft202012Validator:
+    """Avoid constructing a failed oneOf branch for every valid price in every row."""
+    sid = backfill_id("live")
+    canonical = validator("LiveScreenerResponse", sid)
+    decimal = v3_schema()["$defs"]["Decimal"]
+    if decimal.get("type") != "string" or decimal.keys() - {"description", "type", "pattern"}:
+        return canonical
+    # The two types are disjoint. JSON Schema applies the Decimal pattern only to strings.
+    # Work on a private copy so schema registration, generated types and diagnostics stay canonical.
+    doc = deepcopy(schema(sid))
+    branches = [{"$ref": f"{V3_ID}#/$defs/Decimal"}, {"type": "null"}]
+    for field in doc["$defs"]["LiveScreenerItem"]["properties"].values():
+        if field.get("oneOf") == branches and not field.keys() - {"oneOf", "description"}:
+            del field["oneOf"]
+            field.update({**decimal, "type": ["string", "null"]})
+    registry = _registry().with_resource(sid, Resource.from_contents(doc))
+    return Draft202012Validator(canonical.schema, registry=registry, format_checker=canonical.format_checker)
 
 
 class ContractViolation(ValueError):
@@ -92,6 +124,9 @@ class ContractViolation(ValueError):
 
 def check(definition: str, payload: Any, schema_id: str = V3_ID) -> Any:
     """Raise ContractViolation unless ``payload`` (already wire-encoded) matches."""
+    if definition == "LiveScreenerResponse" and schema_id == backfill_id("live"):
+        if _screener_validator().is_valid(payload):
+            return payload
     errs = sorted(validator(definition, schema_id).iter_errors(payload), key=lambda e: list(e.absolute_path))
     if errs:
         raise ContractViolation(definition, [f"/{'/'.join(map(str, e.absolute_path))}: {e.message}" for e in errs])

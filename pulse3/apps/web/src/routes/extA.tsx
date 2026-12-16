@@ -1,9 +1,10 @@
-/** Extension pages owned by work group A (PEX cards). Each entry adds one route and one nav item. */
-import type { ReactElement } from 'react';
-import { MarketPage } from '../pages/ext/a/MarketPage';
-import { RegimePage } from '../pages/ext/a/RegimePage';
-import { SectorDetailPage } from '../pages/ext/a/SectorDetailPage';
-import { TrackRecordPage } from '../pages/ext/a/TrackRecordPage';
+/** Extension pages owned by work group A (PEX cards). Lazy-loaded per route. */
+import { lazy, type ReactElement } from 'react';
+
+const MarketPage = lazy(() => import('../pages/ext/a/MarketPage').then((m) => ({ default: m.MarketPage })));
+const RegimePage = lazy(() => import('../pages/ext/a/RegimePage').then((m) => ({ default: m.RegimePage })));
+const SectorDetailPage = lazy(() => import('../pages/ext/a/SectorDetailPage').then((m) => ({ default: m.SectorDetailPage })));
+const TrackRecordPage = lazy(() => import('../pages/ext/a/TrackRecordPage').then((m) => ({ default: m.TrackRecordPage })));
 
 export interface ExtRoute {
   path: string;

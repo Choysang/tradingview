@@ -709,22 +709,22 @@ export const VERDICT_TEXT: Record<NexusStockProAnalysis['action_plan']['verdict'
 };
 
 export const LAYER_TEXT: Record<StrategyTaxonomyEntry['layer'], string> = {
-  regime_timing: '大盘择时与风控闸门',
+  regime_timing: '大盘择时与风控防线',
   sector_rotation: '板块轮动与主线捕捉',
-  stock_selection: '截面选股 Alpha',
-  intraday_execution: '持仓日内做T与网格执行',
+  stock_selection: '全市场精选选股',
+  intraday_execution: '持仓日内做T与网格降本',
 };
 
 export const PARADIGM_TEXT: Record<StrategyTaxonomyEntry['paradigm'], string> = {
-  top_paper_2026: '2025-2026顶会论文算子',
-  multi_factor_fusion: '多因子ICIR融合',
-  classic_factor: '经典因子与红利价值',
+  top_paper_2026: '顶会论文落地战法',
+  multi_factor_fusion: '多因子稳健融合',
+  classic_factor: '经典价值与低波因子',
   technical_pattern: '经典量价技术战法',
-  sentiment_microstructure: '情绪与微观结构',
+  sentiment_microstructure: '情绪与微观博弈',
   hot_money_seat: '游资接力与席位博弈',
   grid_intraday_t: '底仓做T与自适应网格',
-  rl_distributional: '强化学习与分布分位',
-  llm_hybrid: '受控大模型新闻混合',
+  rl_distributional: '极端风险控制与分位',
+  llm_hybrid: '大模型复核选股',
 };
 
 export const HORIZON_BUCKET_TEXT: Record<StrategyTaxonomyEntry['horizon_bucket'], string> = {

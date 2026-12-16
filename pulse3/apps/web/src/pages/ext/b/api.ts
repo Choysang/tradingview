@@ -6,7 +6,6 @@
  * `Idempotency-Key` header with the SAME value. Types follow extension.schema.json (PEX10 / PEX04 / PEX06 / PEX11).
  */
 import { ApiError, newIdempotencyKey } from '../../../api/client';
-import type { Envelope, ErrorBody, ResponseMeta } from '../../../api/types';
 import { API_ORIGIN } from '../../../config';
 
 export type Params = Record<string, unknown>;
@@ -49,46 +48,15 @@ export interface ScreenContext {
 }
 export interface InstrumentLabel { instrument_id: string; code: string; name: string | null; is_risk_warning: boolean | null }
 
-// ---- transport ---------------------------------------------------------------------------------------------------
-export function encodeQueryValue(v: unknown): string {
-  return typeof v === 'object' ? JSON.stringify(v) : String(v);
-}
-export function encodeQuery(params: Params): string {
-  const sp = new URLSearchParams();
-  for (const [k, v] of Object.entries(params)) {
-    if (v === undefined || v === null) continue;
-    sp.append(k, encodeQueryValue(v));
-  }
-  return sp.toString();
-}
-type ErrBody = { error?: ErrorBody; meta?: ResponseMeta } | null;
-const asErrBody = (b: unknown): ErrBody => (typeof b === 'object' && b !== null ? (b as ErrBody) : null);
+// ---- transport (delegated to shared extHttp) ---------------------------------------------------------------------
+import { encodeQuery, encodeQueryValue, extRequest } from '../../../api/extHttp';
+export { encodeQuery, encodeQueryValue };
 
-async function request<T>(method: 'GET' | 'POST', path: string, init: { query?: Params; body?: unknown; key?: string; signal?: AbortSignal }): Promise<Envelope<T>> {
-  const qs = init.query ? encodeQuery(init.query) : '';
-  const url = `${API_ORIGIN}/v1/x/${path}${qs ? `?${qs}` : ''}`;
-  const headers: Record<string, string> = { Accept: 'application/json' };
-  if (method === 'POST') {
-    headers['Content-Type'] = 'application/json';
-    headers['Idempotency-Key'] = init.key ?? newIdempotencyKey();
-  }
-  let res: Response;
-  try {
-    res = await fetch(url, { method, headers, credentials: 'same-origin', body: method === 'POST' ? JSON.stringify(init.body ?? {}) : undefined, signal: init.signal });
-  } catch (e) {
-    if (e instanceof DOMException && e.name === 'AbortError') throw e;
-    throw new ApiError(0, null, '网络不可用或服务无响应');
-  }
-  let body: unknown = null;
-  try { body = await res.json(); } catch { body = null; }
-  if (!res.ok) throw new ApiError(res.status, asErrBody(body));
-  if (typeof body !== 'object' || body === null || !('data' in body)) throw new ApiError(res.status, null, '服务返回了无法识别的内容');
-  return body as Envelope<T>;
-}
-const get = <T>(path: string, query?: Params, signal?: AbortSignal) => request<T>('GET', path, { query, signal });
+const get = <T>(path: string, query?: Params, signal?: AbortSignal) =>
+  extRequest<T>('GET', `/v1/x/${path}`, { query, signal });
 /** POST with a body carrying `idempotency_key`; the header repeats it (the server rejects a mismatch). */
 function post<T>(path: string, body: Record<string, unknown>, key = newIdempotencyKey()) {
-  return request<T>('POST', path, { body: { ...body, idempotency_key: key }, key });
+  return extRequest<T>('POST', `/v1/x/${path}`, { body: { ...body, idempotency_key: key }, idempotencyKey: key, withIdempotency: true });
 }
 
 export const isNotReady = (e: unknown): boolean => e instanceof ApiError && e.code === 'RESULT_NOT_READY';

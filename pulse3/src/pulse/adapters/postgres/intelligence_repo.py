@@ -49,7 +49,7 @@ def ensure_intel_contracts(conn: psycopg.Connection, now: datetime) -> None:
     from pulse import contracts
     from pulse.domain.intelligence import forecast
 
-    sup = contracts._load("supplemental.schema.json")["$defs"]["CommunityForecastPayload"]
+    sup = contracts.schema(contracts.SUPPLEMENTAL_ID)["$defs"]["CommunityForecastPayload"]
     conn.execute(
         "INSERT INTO core.contract_version(contract_id, schema_version, schema_document, schema_hash, compatibility_policy, created_at)"
         " VALUES (%s,%s,%s,%s,'additive-optional-v1',%s) ON CONFLICT (contract_id, schema_version) DO NOTHING",

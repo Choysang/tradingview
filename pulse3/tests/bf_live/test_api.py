@@ -1,4 +1,4 @@
-"""The two reads over HTTP on real PostgreSQL (envelope + payload contract), and the web fixtures against the same contract."""
+"""Live HTTP reads on real PostgreSQL and web fixtures checked against the same contracts."""
 from __future__ import annotations
 
 import json
@@ -67,6 +67,18 @@ def test_seal_facts_route(client):
     contracts.check("SealFacts", other, contracts.backfill_id("live"))
     assert other["status"] == "not_observed" and other["fact"] is None
     assert client.get("/v1/x/bf/live/seal-facts", params={"instrument_id": "nope"}).status_code == 400
+
+
+@pytest.mark.pg
+def test_autonomy_overview_route(client):
+    response = client.get("/v1/x/bf/live/autonomy")
+    assert response.status_code == 200
+    body = response.json()
+    contracts.check("AutonomyOverviewResponse", body["data"], contracts.backfill_id("live"))
+    contracts.check("ResponseMeta", body["meta"])
+    assert body["data"]["checks"]
+    assert body["data"]["evolution_summary"]["regime_adaptation"]
+    assert client.get("/v1/x/bf/live/autonomy").json()["data"] == body["data"]
 
 
 def test_web_fixtures_pass_the_contract():

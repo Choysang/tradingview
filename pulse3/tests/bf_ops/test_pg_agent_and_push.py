@@ -141,7 +141,7 @@ def test_unconfigured_foreign_and_malformed_destinations_are_refused(fresh, api_
     assert api.post("/v1/x/bf/ops/test-push", {"destination_id": str(uuid.uuid4())}).status_code == 404       # unknown
     assert api.post("/v1/x/bf/ops/test-push", {"destination_id": "nope"}).status_code == 400
     assert api.post("/v1/x/bf/ops/test-push", {"destination_id": hook["destination_id"], "url": "https://x"}).status_code == 400
-    assert api.c.post("/v1/x/bf/ops/test-push", json={"destination_id": hook["destination_id"]}, cookies=api.cookies()).status_code in (400, 422)   # no Idempotency-Key
+    assert api.c.post("/v1/x/bf/ops/test-push", json={"destination_id": hook["destination_id"]}, headers=api.session_headers()).status_code in (400, 422)   # no Idempotency-Key
     assert api.c.post("/v1/x/bf/ops/test-push", json={"destination_id": hook["destination_id"]}, headers={"Idempotency-Key": "z"}).status_code == 403   # no session
     stranger = api_on(dsn, other)                                               # someone else's destination id reads as unknown
     assert stranger.post("/v1/x/bf/ops/test-push", {"destination_id": dests["in_app"]["destination_id"]}).status_code == 404

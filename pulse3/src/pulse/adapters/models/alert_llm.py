@@ -22,12 +22,15 @@ from typing import Mapping
 
 import httpx
 
-from .model_guard import ModelNotAllowed, require_allowed  # noqa: F401 - re-exported for callers
+from . import gemini_client as GC
+from . import llm_router as LR
+from .model_guard import ENV_ALLOWED, ModelNotAllowed, provider_for_model, require_allowed  # noqa: F401 - re-exported for callers
 from .openai_compat import DEFAULT_BASE_URL, ENV_BASE_URL, ENV_KEY_FILE
 
 ENV_MODEL = "PULSE_ALERT_MODEL"
 DEFAULT_MODEL = "gpt-6-luna"       # the old system's default (news_alerts.LLM_DEFAULT_MODEL)
 TIMEOUT_SECONDS = 30.0
+GEMINI_TIMEOUT_SECONDS = 120.0
 
 
 class LlmDisabled(RuntimeError):
@@ -50,12 +53,20 @@ def read_key_file(path: Path) -> str | None:
 
 
 class AlertLlmClient:
-    def __init__(self, *, key_file: Path, model: str = DEFAULT_MODEL, base_url: str = DEFAULT_BASE_URL,
-                 transport: httpx.BaseTransport | None = None):
+    def __init__(self, *, key_file: Path, model: str = DEFAULT_MODEL, base_url: str | None = None,
+                 effort: str | None = None, transport: httpx.BaseTransport | None = None):
         require_allowed(model)                   # raises before anything else exists
         self._key_file = Path(key_file)
         self.model = model
-        self._url = base_url.rstrip("/") + "/responses"
+        self._is_gemini = provider_for_model(model) == "gemini"
+        eff_base = (base_url or "").strip() or (GC.DEFAULT_BASE_URL if self._is_gemini else DEFAULT_BASE_URL)
+        self._base_url = eff_base.rstrip("/")
+        self._url = (
+            f"{self._base_url}/models/{model}:generateContent"
+            if self._is_gemini
+            else self._base_url + "/responses"
+        )
+        self._effort = GC.normalize_thinking_level(effort) if self._is_gemini else (effort or "")
         self._transport = transport
 
     def __repr__(self) -> str:                   # never the key file content
@@ -64,24 +75,58 @@ class AlertLlmClient:
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None, transport: httpx.BaseTransport | None = None) -> "AlertLlmClient | None":
         env = os.environ if env is None else env
-        path = (env.get(ENV_KEY_FILE) or "").strip()
+        # Alert keys historically accept a UTF-8 BOM. Select and open with the same reader.
+        def has_key(name: str) -> bool:
+            path = (env.get(LR.key_file_env_for_model(name)) or "").strip()
+            return bool(path) and read_key_file(Path(path)) is not None
+
+        model = LR.resolve_default_model(env_var=ENV_MODEL, fallback=DEFAULT_MODEL, env=env, key_available=has_key)
+        if ENV_ALLOWED in env:
+            require_allowed(model, env)
+        is_gem = provider_for_model(model) == "gemini"
+        path = (env.get(GC.ENV_KEY_FILE if is_gem else ENV_KEY_FILE) or "").strip()
         if not path or read_key_file(Path(path)) is None:
             return None
-        return cls(key_file=Path(path), model=(env.get(ENV_MODEL) or "").strip() or DEFAULT_MODEL,
-                   base_url=(env.get(ENV_BASE_URL) or "").strip() or DEFAULT_BASE_URL, transport=transport)
+        base_url = (env.get(GC.ENV_BASE_URL if is_gem else ENV_BASE_URL) or "").strip() or None
+        effort = GC.default_thinking_level(env) if is_gem else None
+        return cls(key_file=Path(path), model=model, base_url=base_url, effort=effort, transport=transport)
 
     def check_model(self) -> None:
         """Raises ``ModelNotAllowed`` unless the model is in the allow-list (callers use it before they write a ledger row)."""
         require_allowed(self.model)
 
     def ask(self, instructions: str, prompt: str) -> LlmReply:
-        """One Responses-API call. Never raises for provider or network trouble; raises ``LlmDisabled`` for a forbidden call and ``ModelNotAllowed`` for a model outside the allow-list."""
+        """One LLM call (OpenAI Responses or Google Gemini generateContent). Never raises for provider or network trouble; raises ``LlmDisabled`` for a forbidden call and ``ModelNotAllowed`` for a model outside the allow-list."""
         self.check_model()
         if self._transport is None and os.environ.get("PYTEST_CURRENT_TEST"):
             raise LlmDisabled("real LLM calls are disabled under pytest")
         key = read_key_file(self._key_file)
         if key is None:
             return LlmReply("error_key_file")
+        is_gem = provider_for_model(self.model) == "gemini"
+        if is_gem:
+            try:
+                with GC.GeminiClient(
+                    key,
+                    base_url=self._base_url,
+                    transport=self._transport,
+                    timeout=GEMINI_TIMEOUT_SECONDS,
+                ) as client:
+                    reply = client.ask(
+                        prompt,
+                        model=self.model,
+                        effort=self._effort or GC.DEFAULT_EFFORT,
+                        system=instructions,
+                        enable_web_search=False,
+                    )
+                return LlmReply("ok", reply.text, reply.usage)
+            except GC.CallStop as exc:
+                return LlmReply(exc.reason)
+            except GC.CallFailed as exc:
+                label = exc.label
+                return LlmReply(label if label.startswith("http_") else f"error_{label}")
+            except Exception as exc:
+                return LlmReply(f"error_{type(exc).__name__}")
         try:
             with httpx.Client(transport=self._transport, timeout=TIMEOUT_SECONDS) as c:
                 r = c.post(self._url, headers={"Authorization": f"Bearer {key}"},

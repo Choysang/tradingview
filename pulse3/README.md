@@ -1,6 +1,6 @@
 # Pulse 3
 
-从零重写的新版 Pulse，与旧版（仓库根目录的 `backend/`、`frontend/`）并行运行。旧版代码不被引用；旧版数据仓只作为一个声明过的数据来源被导入。
+Pulse 3 是当前唯一运行版本。旧版已于 2026-11-25 退役，历史数据导入工具仍可用于已声明的快照。详见 [退役记录](docs/m6/LEGACY_RETIREMENT.md)。
 
 **仅用于研究和学习，不构成任何投资建议。**
 
@@ -25,25 +25,43 @@ uv run python -m pulse.adapters.postgres.migrate
 uv run uvicorn pulse.api.app:app --host 127.0.0.1 --port 8200
 ```
 
-网页：`cd apps/web && npm ci && npm run build`，构建结果由同一个服务提供。
+网页依赖由 `apps/web/pnpm-lock.yaml` 锁定。在 `apps/web/` 内执行 `pnpm install --frozen-lockfile` 和 `pnpm build`，再启动上面的服务以加载构建结果。
 
 ## 每日流程（收盘后）
 
-1. `ingest legacy-import`：导入旧版数据仓的增量（研究用前复权日线）。
-2. `ingest live-daily --universe`：全市场原始日线增量（新浪，每秒最多 1 次请求，约一小时）。
-3. `intel news / claims / seats`：新闻、公告观点、龙虎榜席位。
-4. `analysis daily`：生成当天的分析发布。原始日线覆盖不足一半时拒绝发布，并说明原因。
+1. `ingest live-daily --universe`：全市场原始日线增量（新浪，每秒最多 1 次请求，约一小时）。
+2. `intel news / claims / seats`：新闻、公告观点、龙虎榜席位。
+3. `analysis daily`：生成当天的分析发布。原始日线覆盖不足一半时拒绝发布，并说明原因。
 
 ## 测试
 
 ```bash
 uv run pytest -q
-cd apps/web && npx tsc --noEmit && npx vitest run
+cd apps/web
+pnpm typecheck
+pnpm test
 ```
 
-数据库测试需要本机 PostgreSQL（`PULSE_TEST_DSN`）。
+数据库测试读取 `PULSE_TEST_ADMIN_DSN`，默认连接本机 55432 端口。请使用独立的 PostgreSQL 测试实例，测试夹具会创建和删除临时数据库。无法连接时数据库测试将跳过，检查 pytest 汇总中的 skipped 数量。
 
-## 现状与已知缺口
+## 同花顺金融数据 API（HiThink / Fuyao 本地湖库）
+
+可通过 `pulse.workers.hithink` 将同花顺官方接口数据（Market Dumps 10 年全 A 日 K/复权事件、全 A 代码表与 1 年交易日历、真 PIT 财报、每日估值快照、涨跌停/炸板/连板统计、龙虎榜、严重异动、热榜、集合竞价、板块成分与官方快讯）落盘到本地不可变湖库（`PULSE_LAKE/hithink/datasets/*.parquet`）：
+
+```bash
+uv run python -m pulse.workers.hithink status --ping
+uv run python -m pulse.workers.hithink sync-dumps --mode auto
+uv run python -m pulse.workers.hithink sync-daily --with-valuations
+uv run python -m pulse.workers.hithink sync-financials --period quarterly --limit 20 --max-codes 200
+```
+
+密钥读取顺序：`PULSE_HITHINK_KEY_FILE`（服务器 `C:\pulse3\secrets\hithink.key`，通过 `deploy/windows/set_hithink_key.ps1` 写入）→ `HITHINK_FINANCE_API_KEY` → 用户级 `%APPDATA%\hithink-finance\credentials.env`。停用开关为 `PULSE_HITHINK_OFF_FILE`（服务器 `C:\pulse3\switches\hithink.off`）。全链路遵循 `<= 1 req/s` 限速与首次 `429/4001` 熔断。
+
+## 模型调用额度
+
+实时新闻研判需启用 `PULSE_NEXUS_LLM_SWITCH` 并配置可写的 `PULSE_NEXUS_LLM_LEDGER`。选股复核使用 `PULSE_LLM_SCREENER_SWITCH_FILE` 或密钥文件同目录的 `llm_screener.enabled`，额度由 `PULSE_LLM_SCREENER_DAILY_CAP` 控制，设为 0 会停止调用。API 与 CLI 应共享同一账本路径。每次发送前先锁定并记录用量，账本损坏时停止付费调用并报告错误。
+
+## 历史验收记录（截至 M5）
 
 - 已完成：方案中的 M0–M4、I1–I3 与 16 张产品扩展卡片，各自的验证记录在 `docs/*/..._evidence.md`。
 - M5 已做（`docs/m5/`）：

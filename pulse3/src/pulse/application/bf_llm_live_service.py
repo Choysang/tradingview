@@ -278,7 +278,11 @@ class LlmLive:
                 self.store.append([make_row(iso, "day", iso, self.run_id, self._day_body(plan, not_after), at=self.clock())])
             gate = _Gate(self, plan, not_after, self.run_id)
             client = self.client_factory(key)
-            self._ask_all(gate, client, plan, todo)
+            try:
+                self._ask_all(gate, client, plan, todo)
+            finally:
+                if hasattr(client, "close"):
+                    client.close()
             status = "stopped" if gate.stop else "done" if not gate.errors else "partial" if gate.answers else "failed"
             spent_after, _ = R.day_spend(self.store.rows(), iso, self.prices)
             summary = out(status, asked=gate.answers, failed=sum(gate.errors.values()), calls=gate.calls, stop=gate.stop, errors=dict(gate.errors), unsaved=gate.unsaved,
@@ -381,47 +385,51 @@ class LlmLive:
             client = self.client_factory(key)
             system = R.system_text(day)
             asked = []
-            for job in picks:
-                call_no = self.probe_status(self.store.rows())["calls"] + 1
-                base = {"n": call_no, "id": job["id"], "model": self.exp.model, "effort": self.exp.effort, "service_tier": self.exp.service_tier,
-                        "max_output_tokens": self.max_output_tokens, "prompt_sha256": R.prompt_sha256(system, job["prompt"])}
-                try:
-                    require_allowed(self.exp.model)
-                    self.store.append([make_row(iso, "probe", job["id"], self.run_id, {**base, "phase": "ledger"}, at=self.clock())])       # ledger first
-                except Exception as exc:                 # noqa: BLE001 - no ledger row, no request
-                    asked.append({"id": job["id"], "status": f"ledger_error_{type(exc).__name__}"})
-                    break
-                res: dict = {**base, "phase": "result"}
-                stop = False
-                try:
-                    reply = client.ask(job["prompt"], model=self.exp.model, effort=self.exp.effort, system=system, max_output_tokens=self.max_output_tokens,
-                                       service_tier=self.exp.service_tier)
-                except CallStop as exc:
-                    stop = True
-                    reply, res["label"] = exc.reply, exc.reason
-                    res["detail"] = exc.detail or None
-                except CallFailed as exc:
-                    reply, res["label"] = exc.reply, exc.label
-                except Exception as exc:                                    # noqa: BLE001 - class name only
-                    reply, res["label"] = None, type(exc).__name__
-                if reply is not None:
-                    cost = R.estimate_cost(reply.usage, reply.searches, self.prices)
-                    res.update(usage=reply.usage, searches=reply.searches, response_id=reply.response_id, request_id=reply.request_id, status=reply.status,
-                               seconds=reply.seconds, raw_text=reply.text, cost_usd=cost)
+            try:
+                for job in picks:
+                    call_no = self.probe_status(self.store.rows())["calls"] + 1
+                    base = {"n": call_no, "id": job["id"], "model": self.exp.model, "effort": self.exp.effort, "service_tier": self.exp.service_tier,
+                            "max_output_tokens": self.max_output_tokens, "prompt_sha256": R.prompt_sha256(system, job["prompt"])}
                     try:
-                        R.parse_verdict(reply.text)
-                        res["parsed"] = True
-                    except ValueError:
-                        res["parsed"] = False
-                elif "label" in res:
-                    res["cost_usd"] = R.failure_cost(res["label"], None)
-                try:
-                    self.store.append([make_row(iso, "probe", job["id"], self.run_id, res, at=self.clock())])
-                except Exception:                                           # noqa: BLE001 - the ledger row stays; the figures are in the summary below
-                    res["result_row"] = "not written"
-                asked.append({"id": job["id"], "label": res.get("label"), "usage": res.get("usage"), "searches": res.get("searches"), "cost_usd": res.get("cost_usd"), "parsed": res.get("parsed")})
-                if stop:
-                    break
+                        require_allowed(self.exp.model)
+                        self.store.append([make_row(iso, "probe", job["id"], self.run_id, {**base, "phase": "ledger"}, at=self.clock())])       # ledger first
+                    except Exception as exc:                 # noqa: BLE001 - no ledger row, no request
+                        asked.append({"id": job["id"], "status": f"ledger_error_{type(exc).__name__}"})
+                        break
+                    res: dict = {**base, "phase": "result"}
+                    stop = False
+                    try:
+                        reply = client.ask(job["prompt"], model=self.exp.model, effort=self.exp.effort, system=system, max_output_tokens=self.max_output_tokens,
+                                           service_tier=self.exp.service_tier)
+                    except CallStop as exc:
+                        stop = True
+                        reply, res["label"] = exc.reply, exc.reason
+                        res["detail"] = exc.detail or None
+                    except CallFailed as exc:
+                        reply, res["label"] = exc.reply, exc.label
+                    except Exception as exc:                                    # noqa: BLE001 - class name only
+                        reply, res["label"] = None, type(exc).__name__
+                    if reply is not None:
+                        cost = R.estimate_cost(reply.usage, reply.searches, self.prices)
+                        res.update(usage=reply.usage, searches=reply.searches, response_id=reply.response_id, request_id=reply.request_id, status=reply.status,
+                                   seconds=reply.seconds, raw_text=reply.text, cost_usd=cost)
+                        try:
+                            R.parse_verdict(reply.text)
+                            res["parsed"] = True
+                        except ValueError:
+                            res["parsed"] = False
+                    elif "label" in res:
+                        res["cost_usd"] = R.failure_cost(res["label"], None)
+                    try:
+                        self.store.append([make_row(iso, "probe", job["id"], self.run_id, res, at=self.clock())])
+                    except Exception:                                           # noqa: BLE001 - the ledger row stays; the figures are in the summary below
+                        res["result_row"] = "not written"
+                    asked.append({"id": job["id"], "label": res.get("label"), "usage": res.get("usage"), "searches": res.get("searches"), "cost_usd": res.get("cost_usd"), "parsed": res.get("parsed")})
+                    if stop:
+                        break
+            finally:
+                if hasattr(client, "close"):
+                    client.close()
             figures = self.probe_estimate(self.store.rows())
             return out("probed" if all(a.get("label") is None for a in asked) and asked else "probe_partial", per_call=asked, **figures, probe=self.probe_status(self.store.rows()))
 

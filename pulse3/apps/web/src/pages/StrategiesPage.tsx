@@ -18,6 +18,7 @@ import { PapersAndBenchmarkView, SwissArenaView } from './bf/nexus/ArenaAndPaper
 import { ExperimentArchive } from './bf/research/ExperimentArchive';
 import { usePinnedPages } from '../hooks/usePinnedPages';
 import { useStrategyCatalog } from '../hooks/useStrategyCatalog';
+import { handleTabListKeyDown } from '../lib/a11y';
 import { toFixed, toPercent } from '../lib/decimal';
 import { LIFECYCLE_LABEL, OUTCOME_LABEL, ROLE_LABEL, RUN_PURPOSE_LABEL, RUN_STATE_LABEL, fmtTime } from '../lib/format';
 import { gradeOfInstance } from '../lib/grades';
@@ -42,8 +43,8 @@ export function StrategiesPage() {
   return (
     <div className="page">
       <SectionTitle title="策略与联赛" hint="证据等级、实现状态、运行健康和联赛名次是四件不同的事，分别显示。" />
-      <div className="segmented" role="tablist">
-        {TABS.map(([k, l]) => <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? 'on' : ''} onClick={() => set('tab', k)}>{l}</button>)}
+      <div className="segmented" role="tablist" onKeyDown={handleTabListKeyDown}>
+        {TABS.map(([k, l]) => <button key={k} type="button" role="tab" aria-selected={tab === k} tabIndex={tab === k ? 0 : -1} className={tab === k ? 'on' : ''} onClick={() => set('tab', k)}>{l}</button>)}
       </div>
       {tab === 'catalog' && <Catalog />}
       {tab === 'arena' && <SwissArenaView />}

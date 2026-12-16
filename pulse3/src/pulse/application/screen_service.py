@@ -287,21 +287,33 @@ def save_screen(conn: psycopg.Connection, pid: UUID, body: dict, now: datetime) 
     return {"screen": {"object_id": str(sid), "version": version, "content_hash": content}}
 
 
+def _page_position(cursor: str, key: str) -> tuple[dict, int]:
+    try:
+        data = json.loads(cursor)
+        position = data[key]
+        if type(position) is not int or not 0 < position <= 2_147_483_647:
+            raise ValueError("invalid cursor position")
+        return data, position
+    except (ValueError, KeyError, TypeError, RecursionError) as e:
+        raise ScreenError(409, "CURSOR_EXPIRED", "游标无效") from e
+
+
 def list_saved(conn: psycopg.Connection, pid: UUID, limit: int, cursor: str | None) -> tuple[list[dict], dict]:
+    c, start = _page_position(cursor, "off") if cursor is not None else ({}, 0)
+    # The hash covers every latest version. Only transfer and decode ASTs for this page,
+    # using the same statement snapshot and deterministic order for both.
     rows = conn.execute(
-        "SELECT DISTINCT ON (screen_id) screen_id, screen_version, display_name, ast, universe_policy_version, updated_at"
-        " FROM ui.saved_screen WHERE principal_id=%s ORDER BY screen_id, screen_version DESC", (pid,)).fetchall()
-    rows.sort(key=lambda r: (-r["updated_at"].timestamp(), str(r["screen_id"])))
+        """WITH latest AS (
+               SELECT DISTINCT ON (screen_id) screen_id, screen_version, display_name, ast, universe_policy_version, updated_at
+               FROM ui.saved_screen WHERE principal_id = %s ORDER BY screen_id, screen_version DESC
+           )
+           SELECT screen_id, screen_version, display_name, universe_policy_version,
+                  CASE WHEN row_number() OVER ordered BETWEEN %s AND %s THEN ast END AS ast
+           FROM latest WINDOW ordered AS (ORDER BY updated_at DESC, screen_id)
+           ORDER BY updated_at DESC, screen_id""", (pid, start + 1, start + limit)).fetchall()
     snap = sha256_of([[str(r["screen_id"]), r["screen_version"]] for r in rows])
-    start = 0
-    if cursor:
-        try:
-            c = json.loads(cursor)
-            if c["snap"] != snap:
-                raise ScreenError(409, "CURSOR_EXPIRED", "保存的筛选已变化，请从头翻页")
-            start = int(c["off"])
-        except (ValueError, KeyError, TypeError) as e:
-            raise ScreenError(409, "CURSOR_EXPIRED", "游标无效") from e
+    if cursor is not None and (c.get("snap") != snap or start >= len(rows)):
+        raise ScreenError(409, "CURSOR_EXPIRED", "保存的筛选已变化，请从头翻页")
     page = rows[start:start + limit]
     nxt = json.dumps({"snap": snap, "off": start + limit}) if start + limit < len(rows) else None
     items = [{"screen_id": str(r["screen_id"]), "screen_version": r["screen_version"], "display_name": r["display_name"], "ast": r["ast"],
@@ -323,14 +335,10 @@ def query_run(conn: psycopg.Connection, pid: UUID, run_id: UUID, limit: int, cur
     if run["state"] != "ready":
         raise ScreenError(422, "SCREEN_RUN_FAILED", f"筛选运行未成功：{run['error_code'] or run['state']}")
     start = 0
-    if cursor:
-        try:
-            c = json.loads(cursor)
-            if c["run"] != str(run_id) or c["hash"] != run["result_hash"]:
-                raise ScreenError(409, "CURSOR_EXPIRED", "游标不属于该次运行")
-            start = int(c["pos"])
-        except (ValueError, KeyError, TypeError) as e:
-            raise ScreenError(409, "CURSOR_EXPIRED", "游标无效") from e
+    if cursor is not None:
+        c, start = _page_position(cursor, "pos")
+        if c.get("run") != str(run_id) or c.get("hash") != run["result_hash"]:
+            raise ScreenError(409, "CURSOR_EXPIRED", "游标不属于该次运行")
     rows = conn.execute("SELECT * FROM research.screen_run_row WHERE screen_run_id=%s AND sort_position>%s ORDER BY sort_position LIMIT %s",
                         (run_id, start, limit + 1)).fetchall()
     more = len(rows) > limit

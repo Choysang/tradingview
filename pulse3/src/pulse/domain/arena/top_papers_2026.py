@@ -489,7 +489,12 @@ def score_kdd2026_ebm_interpretable(slices: Sequence[DailyStockBarSlice]) -> dic
     return _pct_ranks(composite)
 
 
-def score_ijcai2026_prism_vq_moe(slices: Sequence[DailyStockBarSlice], *, market_regime: str = "range_chop") -> dict[str, float]:
+def score_ijcai2026_prism_vq_moe(
+    slices: Sequence[DailyStockBarSlice],
+    *,
+    market_regime: str = "range_chop",
+    precomputed: tuple[Mapping[str, float], Mapping[str, float], Mapping[str, float], Mapping[str, float]] | None = None,
+) -> dict[str, float]:
     """IJCAI 2026 PRISM-VQ (adapted from K=512 prototypes to 4-regime discrete codebook) + AAAI 2025 AlphaForge + Alpha-R1."""
     regime_weights = {
         "bull_mainline": (0.35, 0.20, 0.30, 0.15),       # (LotMom, TugOfWar, SectorHypergraph, MarginLotteryShield)
@@ -498,10 +503,13 @@ def score_ijcai2026_prism_vq_moe(slices: Sequence[DailyStockBarSlice], *, market
         "defensive_bear": (0.05, 0.45, 0.10, 0.40),
     }
     w_mom, w_tow, w_sec, w_shd = regime_weights.get(market_regime, (0.15, 0.40, 0.20, 0.25))
-    s_mom = score_ms2025_lot_momentum(slices)
-    s_tow = score_jfqa2025_micro_tug_of_war(slices)
-    s_sec = score_aaai2024_sector_hypergraph(slices)
-    s_shd = score_jf2026_margin_lottery_shield(slices)
+    if precomputed is not None:
+        s_mom, s_tow, s_sec, s_shd = precomputed
+    else:
+        s_mom = score_ms2025_lot_momentum(slices)
+        s_tow = score_jfqa2025_micro_tug_of_war(slices)
+        s_sec = score_aaai2024_sector_hypergraph(slices)
+        s_shd = score_jf2026_margin_lottery_shield(slices)
     all_ids = {s.instrument_id for s in slices if len(s.closes) >= 22 and s.closes[-1] >= 2.0}
     raw = {
         iid: (

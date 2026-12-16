@@ -171,10 +171,10 @@ def test_get_trade_plan_hides_another_users_edit(make_api, conn, principal, plan
     drain(conn)
     cp = api.get("query-plan-proposal", proposal_id=pid).json()["data"]["compiled_plan"]
     path = f"/v1/plans/{cp['plan_id']}/versions/{cp['plan_version']}"
-    assert api.c.get(path, cookies={"pulse_session": f"tok-{principal}"}).status_code == 200
+    assert api.c.get(path, headers={"Cookie": f"pulse_session=tok-{principal}"}).status_code == 200
     stranger = uuid.uuid4()
     api2 = make_api(principal, stranger).as_(stranger)
-    assert api2.c.get(path, cookies={"pulse_session": f"tok-{stranger}"}).status_code == 404
+    assert api2.c.get(path, headers={"Cookie": f"pulse_session=tok-{stranger}"}).status_code == 404
     assert api2.c.get(path).status_code == 404                      # anonymous
     sys_path = f"/v1/plans/{plans['plan']['plan_id']}/versions/{plans['plan']['plan_version']}"
     assert api2.c.get(sys_path).status_code == 200                  # system plan stays public

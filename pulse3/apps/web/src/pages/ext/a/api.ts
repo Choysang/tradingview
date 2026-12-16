@@ -5,8 +5,8 @@
  */
 import { useQuery, type UseQueryOptions } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
-import { ApiError } from '../../../api/client';
 import { API_ORIGIN } from '../../../config';
+import { encodeQuery, extRequest, type QueryParams as Params } from '../../../api/extHttp';
 import type {
   ArtifactBody, QueryMarketSentimentData, QueryMarketTodayData, QueryRankingHistoryData, QueryRankingTrackRecordData,
   QuerySectorDetailsData, Resp, Scope, TapePage,
@@ -26,28 +26,10 @@ export const REQUEST_FIELDS = {
   streamRegisteredUpdates: ['cursor', 'scope', 'accepted_schema_versions'],
 } as const;
 
-type Params = Record<string, unknown>;
-
-export function toQuery(params: Params): string {
-  const sp = new URLSearchParams();
-  for (const [k, v] of Object.entries(params)) {
-    if (v === undefined || v === null) continue;
-    sp.set(k, typeof v === 'object' ? JSON.stringify(v) : String(v));
-  }
-  return sp.toString();
-}
+export const toQuery = encodeQuery;
 
 export async function extGet<T>(path: string, params: Params = {}, signal?: AbortSignal): Promise<Resp<T>> {
-  let res: Response;
-  try {
-    res = await fetch(`${API_ORIGIN}${path}?${toQuery(params)}`, { signal, headers: { Accept: 'application/json' } });
-  } catch (e) {
-    if (e instanceof DOMException && e.name === 'AbortError') throw e;
-    throw new ApiError(0, null, '网络不可用或服务无响应');
-  }
-  const body = (await res.json().catch(() => null)) as (Resp<T> & { error?: { code: string; message: string; retryable: boolean; field_errors: [] } }) | null;
-  if (!res.ok || !body || body.error) throw new ApiError(res.status, body as never);
-  return body;
+  return extRequest<T>('GET', path, { query: params, signal, requireData: false }) as unknown as Promise<Resp<T>>;
 }
 
 export const extOps = {

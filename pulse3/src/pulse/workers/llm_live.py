@@ -35,6 +35,7 @@ from pathlib import Path
 
 from pulse import config
 from pulse.adapters.lake import LakeStore
+from pulse.adapters.models import llm_router as LR
 from pulse.adapters.models import responses_client as RC
 from pulse.adapters.postgres import db
 from pulse.contracts import to_wire
@@ -89,7 +90,7 @@ def build_service(conn, lake: LakeStore, switch: Path, exp: X.Experiment):
     from pulse.application.bf_llm_live_store import open_lake_store
 
     return LlmLive(open_lake_store(conn, lake, exp.dataset), context=lambda d: IN.load_day_plan(conn, lake, d), labels=lambda ds: IN.load_labels(conn, lake, ds),
-                   key_loader=RC.read_key, client_factory=lambda key: RC.ResponsesClient(key), prices=R.prices_from_env(model=exp.model), cap_usd=R.daily_cap_from_env(),
+                   key_loader=lambda: LR.read_key_for_model(exp.model), client_factory=lambda key: LR.open_client_for_model(exp.model, key), prices=R.prices_from_env(model=exp.model), cap_usd=R.daily_cap_from_env(),
                    max_output_tokens=R.max_output_tokens_from_env(), switch_on=switch.is_file, register=lambda now: REG.register(conn, now, exp), experiment=exp)
 
 

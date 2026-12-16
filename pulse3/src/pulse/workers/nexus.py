@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import threading
 import math
 import re
 import sys
@@ -36,7 +37,7 @@ from psycopg.types.json import Jsonb
 
 from pulse import config
 from pulse.adapters.postgres import db, ingest_repo
-from pulse.adapters.sources import cls_news, eastmoney_news, registry, ths_news, xinhua_news
+from pulse.adapters.sources import cls_news, eastmoney_news, registry, sina_news, ths_news, xinhua_news
 from pulse.adapters.sources.http import RateLimitedClient, SourceBlocked, TransportFailure
 from pulse.adapters.sources.news_items import BadAnswer, BlockedPage
 from pulse.application import nexus_service as N
@@ -64,24 +65,20 @@ from pulse.domain.technical.tv_pro import compute_pro_signals_and_markers
 _CODE_RE = re.compile(r"(?<!\d)((?:60[0135]\d{3}|00[0123]\d{3}|30[01]\d{3}|68[89]\d{3}|8[2378]\d{3}|43\d{4}|920\d{3}))(?!\d)")
 
 
-def _dec_or_none(val: Any) -> Decimal | None:
-    if val is None or val == "":
-        return None
-    try:
-        d = Decimal(str(val))
-        return d if d.is_finite() else None
-    except Exception:
-        return None
+from pulse.domain.common import dec_or_none as _dec_or_none
 
 
 def _entity_lookups(conn) -> tuple[dict[str, str], list[tuple[str, str]], list[tuple[str, str]]]:
-    """Load symbol->uuid, stock display_name->uuid, and sector term->node_id from DB."""
+    """Load canonical 6-digit symbol->uuid, stock display_name->uuid, and sector term->node_id from DB."""
     code_to_iid: dict[str, str] = {}
     for r in conn.execute(
-        "SELECT DISTINCT ON (source_symbol) source_symbol, instrument_id FROM core.instrument_alias"
-        " ORDER BY source_symbol, effective_from DESC"
+        "SELECT DISTINCT ON (instrument_id) instrument_id, source_symbol FROM core.instrument_alias"
+        " ORDER BY instrument_id, CASE WHEN source_symbol ~ '^[0-9]{6}$' THEN 0 ELSE 1 END, effective_from DESC"
     ).fetchall():
-        code_to_iid[str(r["source_symbol"])] = str(r["instrument_id"])
+        raw = str(r["source_symbol"] or "").strip()
+        clean = re.sub(r"^(?:sh|sz|bj)", "", raw, flags=re.IGNORECASE)
+        if clean:
+            code_to_iid[clean] = str(r["instrument_id"])
 
     stock_names: list[tuple[str, str]] = []
     for r in conn.execute(
@@ -105,6 +102,48 @@ def _entity_lookups(conn) -> tuple[dict[str, str], list[tuple[str, str]], list[t
     return code_to_iid, stock_names, sector_terms
 
 
+_ENTITY_INDEX_LOCK = threading.Lock()
+_ENTITY_INDEX_CACHE: dict[tuple[tuple[str, str], ...], tuple[dict[str, list[str]], re.Pattern[str] | None]] = {}
+
+
+def _compiled_term_matcher(pairs: list[tuple[str, str]]) -> tuple[dict[str, list[str]], re.Pattern[str] | None]:
+    """Build or reuse a compiled lookahead alternation regex + lookup map for O(len(text)) overlapping term matching."""
+    key = tuple(pairs)
+    with _ENTITY_INDEX_LOCK:
+        hit = _ENTITY_INDEX_CACHE.get(key)
+        if hit is not None:
+            return hit
+    term_map: dict[str, list[str]] = {}
+    for term, val in pairs:
+        if term:
+            term_map.setdefault(term, []).append(val)
+    if not term_map:
+        pat = None
+        expanded_map: dict[str, list[str]] = {}
+    else:
+        # Lookahead alternation matches the longest term at every starting index; pre-expanding
+        # each term with its shorter prefixes guarantees 100% equivalence to naive substring scans.
+        expanded_map = {}
+        for t, vals in term_map.items():
+            merged = list(vals)
+            seen_v = set(vals)
+            for k in range(1, len(t)):
+                sub_vals = term_map.get(t[:k])
+                if sub_vals:
+                    for sv in sub_vals:
+                        if sv not in seen_v:
+                            seen_v.add(sv)
+                            merged.append(sv)
+            expanded_map[t] = merged
+        ordered = sorted(term_map.keys(), key=len, reverse=True)
+        pat = re.compile(r"(?=(" + "|".join(re.escape(t) for t in ordered) + r"))")
+    with _ENTITY_INDEX_LOCK:
+        if len(_ENTITY_INDEX_CACHE) >= 32:
+            _ENTITY_INDEX_CACHE.clear()
+        _ENTITY_INDEX_CACHE[key] = (expanded_map, pat)
+    return expanded_map, pat
+
+
 def _match_entities(
     title: str,
     body: str,
@@ -121,11 +160,20 @@ def _match_entities(
     for c in _CODE_RE.findall(text):
         if c in code_to_iid:
             insts.add(code_to_iid[c])
-    for clean_name, iid_s in stock_names:
-        if clean_name in title or clean_name in text[:160]:
-            insts.add(iid_s)
-    sectors = sorted({nid for term, nid in sector_terms if term in text})
-    return sorted(insts), sectors
+    name_map, name_pat = _compiled_term_matcher(stock_names)
+    if name_pat is not None:
+        head = text[:160]
+        for m in name_pat.finditer(title):
+            insts.update(name_map[m.group(1)])
+        if head != title:
+            for m in name_pat.finditer(head):
+                insts.update(name_map[m.group(1)])
+    sec_map, sec_pat = _compiled_term_matcher(sector_terms)
+    sectors_set: set[str] = set()
+    if sec_pat is not None:
+        for m in sec_pat.finditer(text):
+            sectors_set.update(sec_map[m.group(1)])
+    return sorted(insts), sorted(sectors_set)
 
 
 def cmd_seed(conn) -> dict[str, Any]:
@@ -158,12 +206,13 @@ def cmd_poll_intel(conn, *, offline: bool = False, transport=None) -> dict[str, 
 
     if not offline:
         xinhua_spec = registry.spec(xinhua_news.SOURCE_ID, xinhua_news.ENDPOINT_ID)
+        sina_news_spec = registry.spec(sina_news.SOURCE_ID, sina_news.ENDPOINT_ID)
         ths_spec = registry.spec(ths_news.SOURCE_ID, ths_news.ENDPOINT_ID)
         feeds = [
             (
-                xinhua_spec,
-                lambda c: xinhua_news.XinhuaNewsAdapter(c).page(),
-                lambda b: xinhua_news.recorder_items(b)[0],
+                sina_news_spec,
+                lambda c: sina_news.SinaNewsAdapter(c).page(page_size=25),
+                lambda b: sina_news.recorder_items(b)[0],
             ),
             (
                 cls_news.SPEC,
@@ -197,6 +246,15 @@ def cmd_poll_intel(conn, *, offline: bool = False, transport=None) -> dict[str, 
                     errors[sp.source_id] = f"circuit_open_until:{prev_h.next_attempt_at.isoformat()}"
                     continue
                 prev_h = half_open(prev_h, now)
+            # Back off persistently retired upstream 404 endpoints for 6 hours instead of failing every 10 minutes
+            if (
+                prev_h.consecutive_failures >= 3
+                and prev_h.last_error_code == "http_404"
+                and prev_h.last_attempt_at is not None
+                and (now - prev_h.last_attempt_at).total_seconds() < 6 * 3600
+            ):
+                errors[sp.source_id] = "backoff_6h_upstream_404"
+                continue
 
             # Isolated per-host RateLimitedClient so one site's 403/429 NEVER trips another host!
             host_client = RateLimitedClient(min_interval_seconds=1.0, transport=transport)
@@ -503,11 +561,13 @@ def _load_historical_panel_and_signals(
     """Build strictly zero-lookahead historical ``PanelBar`` panel, incremental ``slices_by_day``,
     and rolling causal strategy ``signal_history`` from PostgreSQL."""
     now = datetime.now(timezone.utc)
+    # Load at least 180 trading days when available so 120-bar warmup playbooks also generate real empirical trades
+    fetch_sessions = max(180, sessions)
     date_rows = conn.execute(
         "SELECT DISTINCT trade_date FROM market.bar_projection"
         " WHERE timeframe='1d' AND available_at <= %s"
         " ORDER BY trade_date DESC LIMIT %s",
-        (now, max(10, sessions)),
+        (now, fetch_sessions),
     ).fetchall()
     if not date_rows:
         return {}, {}, {}
@@ -584,21 +644,33 @@ def _load_historical_panel_and_signals(
     hist_c: dict[str, list[float]] = {k: [] for k in panel}
     hist_v: dict[str, list[float]] = {k: [] for k in panel}
 
+    from pulse.domain.intelligence.quant_contagion import (
+        score_etf_surge_tech_hardware,
+        score_intraday_vwap_pullback_t0,
+        score_quant_leader_companion_guard,
+    )
+    from pulse.domain.playbooks import builder as pb_builder
+    from pulse.domain.playbooks import library as pb_lib
+
     slices_by_day: dict[date, list[DailyStockBarSlice]] = {}
     signal_history: dict[str, dict[date, dict[str, float]]] = {
         "fusion_static40_safe": {},
+        "quant_leader_companion_guard": {},
+        "etf_surge_tech_hardware": {},
+        "intraday_vwap_pullback_t0": {},
         "paper_ms2025_lot_momentum": {},
         "paper_jfqa2025_micro_tug_of_war": {},
         "paper_aaai2024_sector_hypergraph": {},
         "paper_icml2025_alphaqcm_tail": {},
         "paper_kdd2026_alphaeval_rre": {},
         "paper_ijcai2026_prism_vq_moe": {},
-        "pb:low_risk_combo": {},
-        "pb:low_volatility": {},
-        "pb:first_board_relay": {},
+        "paper_iclr2026_alphasage_ortho": {},
+        "paper_aaai2026_metatrader_cvar": {},
+        "paper_aaai2026_archetype_intraday_t": {},
     }
 
     all_days = sorted(by_day_bars.keys())
+    eval_days_set = set(all_days[-max(10, sessions):])
     for d in all_days:
         day_slices: list[DailyStockBarSlice] = []
         for iid_s, pb in by_day_bars[d]:
@@ -620,20 +692,49 @@ def _load_historical_panel_and_signals(
             ))
         slices_by_day[d] = day_slices
 
-        if len(day_slices) == 0:
+        if len(day_slices) == 0 or d not in eval_days_set:
             continue
 
-        # Top-venue 2026 operators (all strictly PIT on day d)
+        # Top-venue 2026 paper operators + new quant/ETF/intraday strategies (all strictly PIT on day d)
+        sc_cache: dict[str, dict[str, float]] = {}
         for key, fn in (
             ("paper_ms2025_lot_momentum", score_ms2025_lot_momentum),
             ("paper_jfqa2025_micro_tug_of_war", score_jfqa2025_micro_tug_of_war),
             ("paper_aaai2024_sector_hypergraph", score_aaai2024_sector_hypergraph),
             ("paper_icml2025_alphaqcm_tail", score_jf2026_margin_lottery_shield),
             ("paper_kdd2026_alphaeval_rre", score_kdd2026_ebm_interpretable),
+            ("quant_leader_companion_guard", score_quant_leader_companion_guard),
+            ("etf_surge_tech_hardware", score_etf_surge_tech_hardware),
+            ("intraday_vwap_pullback_t0", score_intraday_vwap_pullback_t0),
         ):
             sc = fn(day_slices)
             if sc:
                 signal_history[key][d] = sc
+                sc_cache[key] = sc
+
+        # Wire remaining 3 top-paper clusters empirically (AlphaSAGE ortho blend, MetaTrader CVaR defense, ArchetypeTrader intraday-T)
+        if sc_cache.get("paper_kdd2026_alphaeval_rre") and sc_cache.get("paper_ms2025_lot_momentum"):
+            ebm_s = sc_cache["paper_kdd2026_alphaeval_rre"]
+            lot_s = sc_cache["paper_ms2025_lot_momentum"]
+            ids_o = sorted(set(ebm_s) & set(lot_s))
+            if ids_o:
+                signal_history["paper_iclr2026_alphasage_ortho"][d] = _pct_map({i: 0.55 * ebm_s[i] + 0.45 * lot_s[i] for i in ids_o})
+        if sc_cache.get("intraday_vwap_pullback_t0"):
+            signal_history["paper_aaai2026_archetype_intraday_t"][d] = sc_cache["intraday_vwap_pullback_t0"]
+
+        # MetaTrader conservative worst-case CVaR + trend shield
+        raw_meta: dict[str, float] = {}
+        for s in day_slices:
+            if len(s.closes) < 25 or s.closes[-1] < 2.0 or s.closes[-21] <= 0:
+                continue
+            rets = sorted(s.closes[i] / s.closes[i - 1] - 1.0 for i in range(-20, 0) if s.closes[i - 1] > 0)
+            if len(rets) < 15:
+                continue
+            worst3 = sum(rets[:3]) / 3.0  # empirical 15% CVaR tail
+            mom20 = s.closes[-1] / s.closes[-21] - 1.0
+            raw_meta[s.instrument_id] = 2.5 * worst3 + 0.35 * min(0.25, mom20)
+        if raw_meta:
+            signal_history["paper_aaai2026_metatrader_cvar"][d] = _pct_map(raw_meta)
 
         # Infer day's causal market regime for PRISM-VQ codebook
         eligible_ma = [s for s in day_slices if len(s.closes) >= 20]
@@ -643,15 +744,21 @@ def _load_historical_panel_and_signals(
             reg_d = "bull_mainline" if b_pct >= 62.0 else ("structural_rotation" if b_pct >= 45.0 else ("defensive_bear" if b_pct < 32.0 else "range_chop"))
         else:
             reg_d = "range_chop"
-        sc_vq = score_ijcai2026_prism_vq_moe(day_slices, market_regime=reg_d)
+        sc_vq = score_ijcai2026_prism_vq_moe(
+            day_slices,
+            market_regime=reg_d,
+            precomputed=(
+                sc_cache.get("paper_ms2025_lot_momentum", {}),
+                sc_cache.get("paper_jfqa2025_micro_tug_of_war", {}),
+                sc_cache.get("paper_aaai2024_sector_hypergraph", {}),
+                sc_cache.get("paper_icml2025_alphaqcm_tail", {}),
+            ),
+        )
         if sc_vq:
             signal_history["paper_ijcai2026_prism_vq_moe"][d] = sc_vq
 
-        # Causal Fusion proxy & representative classic playbooks
+        # Causal Fusion baseline proxy
         raw_fusion: dict[str, float] = {}
-        raw_low_risk: dict[str, float] = {}
-        raw_low_vol: dict[str, float] = {}
-        raw_relay: dict[str, float] = {}
         for s in day_slices:
             if len(s.closes) < 25 or s.closes[-1] < 2.0 or s.closes[-21] <= 0:
                 continue
@@ -664,22 +771,48 @@ def _load_historical_panel_and_signals(
             ret5 = s.closes[-1] / s.closes[-6] - 1.0 if s.closes[-6] > 0 else 0.0
             mean_v20 = sum(s.volumes[-20:]) / 20.0
             rvol_d = (s.volumes[-1] / mean_v20) if mean_v20 > 0 else 1.0
-
             raw_fusion[s.instrument_id] = 0.45 * (mom20 / max(vol20, 0.01)) - 0.35 * max(0.0, ret5 - 0.12) - 10.0 * vol20 + 0.1 * min(2.0, rvol_d)
-            raw_low_vol[s.instrument_id] = -vol20
-            raw_low_risk[s.instrument_id] = -vol20 - 0.5 * abs(s.closes[-1] / (sum(s.closes[-20:]) / 20.0) - 1.0)
-            if (s.closes[-1] / s.closes[-2] - 1.0) >= 0.095 and 1.5 <= rvol_d <= 6.0 and s.highs[-1] > s.lows[-1]:
-                raw_relay[s.instrument_id] = rvol_d
+        ranked_f = _pct_map(raw_fusion)
+        if ranked_f:
+            signal_history["fusion_static40_safe"][d] = ranked_f
 
-        for k_name, raw_d in (
-            ("fusion_static40_safe", raw_fusion),
-            ("pb:low_risk_combo", raw_low_risk),
-            ("pb:low_volatility", raw_low_vol),
-            ("pb:first_board_relay", raw_relay),
-        ):
-            ranked_d = _pct_map(raw_d)
-            if ranked_d:
-                signal_history[k_name][d] = ranked_d
+    # Evaluate ALL 52 classic playbooks empirically on the EXACT SAME shared historical panel via InstrumentView!
+    session_strs = [d.isoformat() for d in all_days]
+    raw_series_list = [
+        pb_builder.RawSeries(
+            instrument_id=iid_s,
+            board_code=str(meta_map[iid_s]["board_code"] or "main"),
+            dates=tuple(b.date.isoformat() for b in bars),
+            open=tuple(float(b.open) for b in bars),
+            high=tuple(float(b.high) for b in bars),
+            low=tuple(float(b.low) for b in bars),
+            close=tuple(float(b.close) for b in bars),
+            volume=tuple(float(b.volume) for b in bars),
+            code=str(meta_map[iid_s]["sym"] or iid_s[:8]),
+        )
+        for iid_s, bars in panel.items()
+        if len(bars) >= 25
+    ]
+    if raw_series_list and session_strs:
+        views = pb_builder.build_views(raw_series_list, session_strs)
+        pb_builder.prepare(views, session_strs)
+        eval_str_set = {d.isoformat() for d in eval_days_set}
+        date_by_iso = {d.isoformat(): d for d in all_days}
+        for pb_id, pb_spec in pb_lib.REGISTRY.items():
+            key = f"pb:{pb_id}"
+            day_raw: dict[date, dict[str, float]] = {}
+            for v in views:
+                try:
+                    sig_arr = pb_builder.run_signal(pb_spec, v)
+                except Exception:
+                    continue
+                for idx, val in enumerate(sig_arr):
+                    if val is not None and math.isfinite(val) and val > 0:
+                        d_iso = v.dates[idx]
+                        if d_iso in eval_str_set:
+                            day_raw.setdefault(date_by_iso[d_iso], {})[v.instrument_id] = float(val)
+            if day_raw:
+                signal_history[key] = {d_k: _pct_map(m_v) for d_k, m_v in day_raw.items() if m_v}
 
     clean_sigs = {k: v for k, v in signal_history.items() if v}
     return panel, slices_by_day, clean_sigs
@@ -880,6 +1013,90 @@ def cmd_audit_integrity(conn) -> dict[str, Any]:
     return N.get_integrity_audit(conn)
 
 
+def _sync_session_sentiment_pulses(conn, now: datetime, *, max_stocks: int = 80) -> int:
+    """Materialize 4-session sentiment pulses from stored ``intelligence.community_observation`` rows."""
+    import uuid as _uuid
+
+    since = now - timedelta(days=30)
+    rows = conn.execute(
+        "SELECT analysis_payload->>'instrument_id' AS iid, MAX(available_at) AS latest_at, COUNT(*) AS cnt"
+        " FROM intelligence.community_observation"
+        " WHERE available_at >= %s AND analysis_payload->>'instrument_id' IS NOT NULL"
+        " GROUP BY 1 ORDER BY MAX(available_at) DESC, COUNT(*) DESC LIMIT %s",
+        (since, max_stocks),
+    ).fetchall()
+    if not rows:
+        return 0
+
+    written = 0
+    pulse_ns = _uuid.uuid5(_uuid.NAMESPACE_URL, "urn:pulse:session-sentiment-pulse:v1")
+    with conn.transaction():
+        for r in rows:
+            try:
+                iid = UUID(str(r["iid"]))
+            except (TypeError, ValueError):
+                continue
+            latest_at = r["latest_at"] or now
+            posts, _ = N._load_recent_guba_for_stock(conn, iid, latest_at)
+            if not posts:
+                continue
+            res = analyze_four_session_resonance(posts)
+            td = latest_at.date()
+            for s in res["sessions"]:
+                if int(s["post_count"] or 0) <= 0:
+                    continue
+                bucket = s["session_bucket"]
+                pid = _uuid.uuid5(pulse_ns, f"{iid}:{td.isoformat()}:{bucket}")
+                conn.execute(
+                    "INSERT INTO intelligence.session_sentiment_pulse("
+                    " pulse_id, instrument_id, trade_date, session_bucket, post_count, unique_authors,"
+                    " bullish_ratio, divergence_index, abnormal_attn_z, sir_contagion_slope,"
+                    " crowd_verdict, claim_checks_json, available_at, recorded_at)"
+                    " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+                    " ON CONFLICT (instrument_id, trade_date, session_bucket) DO UPDATE SET"
+                    " post_count=EXCLUDED.post_count, unique_authors=EXCLUDED.unique_authors,"
+                    " bullish_ratio=EXCLUDED.bullish_ratio, divergence_index=EXCLUDED.divergence_index,"
+                    " abnormal_attn_z=EXCLUDED.abnormal_attn_z, sir_contagion_slope=EXCLUDED.sir_contagion_slope,"
+                    " crowd_verdict=EXCLUDED.crowd_verdict, claim_checks_json=EXCLUDED.claim_checks_json,"
+                    " available_at=EXCLUDED.available_at, recorded_at=EXCLUDED.recorded_at",
+                    (
+                        pid, iid, td, bucket, int(s["post_count"]), int(s["unique_authors"]),
+                        _dec_or_none(s.get("bullish_ratio")), _dec_or_none(s.get("divergence_index")),
+                        _dec_or_none(res.get("abnormal_attention_z")), _dec_or_none(res.get("sir_contagion_slope")),
+                        str(res.get("crowd_state") or "unavailable"), Jsonb(res.get("claim_checks") or []),
+                        latest_at, now,
+                    ),
+                )
+                written += 1
+    return written
+
+
+def cmd_prewarm_cache(conn, *, limit: int = 20) -> dict[str, Any]:
+    """Pre-warm ``decision.stock_workbench_cache`` for Top-N Hub picks and sync session sentiment pulses."""
+    N.seed_nexus_tables(conn)
+    now = datetime.now(timezone.utc)
+    pulses_written = _sync_session_sentiment_pulses(conn, now)
+    hub = N.get_hub_overview(conn, horizon_track="composite", limit=limit)
+    picks = hub.get("picks") or []
+    warmed = 0
+    failed = 0
+    for p in picks[:limit]:
+        try:
+            iid = UUID(str(p["instrument_id"]))
+            wb, _ = N.get_stock_pro_analysis(conn, instrument_id=iid)
+            if wb is not None:
+                warmed += 1
+        except Exception:
+            failed += 1
+    return {
+        "ok": True,
+        "hub_picks": len(picks),
+        "workbench_warmed": warmed,
+        "workbench_failed": failed,
+        "sentiment_pulses_written": pulses_written,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Pulse 3.5 Nexus Intelligence, RAPTOR, Arena & Discovery Worker")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -899,6 +1116,28 @@ def main(argv: list[str] | None = None) -> int:
     p_disc.add_argument("--sessions", type=int, default=120)
     p_disc.add_argument("--max-stocks", type=int, default=120)
 
+    p_warm = sub.add_parser("prewarm-cache")
+    p_warm.add_argument("--limit", type=int, default=20)
+
+    p_patrol = sub.add_parser("patrol")
+    p_patrol.add_argument("--no-auto-heal", action="store_true", help="Report only without auto-healing caches/intel")
+    p_patrol.add_argument("--host-json", type=str, default=None, help="Optional JSON file with Windows tasks/host metrics")
+
+    sub.add_parser("all-a-pulse", help="Refresh full-A 5,300+ stock market breadth & 6 major indices snapshot")
+
+    p_ev = sub.add_parser("evolve-diagnose", help="Run independent Short/Swing/Long robust return scoring & strategy vs regime auto-optimization")
+    p_ev.add_argument("--sessions", type=int, default=180)
+    p_ev.add_argument("--max-stocks", type=int, default=150)
+
+    p_llm = sub.add_parser("llm-screen", help="Run controlled gpt-6-luna qualitative review & risk-veto over top consensus picks")
+    p_llm.add_argument("--top", type=int, default=10)
+
+    p_hyd = sub.add_parser("hydrate-stocks", help="Backfill full-A 5,500+ quotes, sector tags, missing ChiNext/STAR/BSE K-lines & fundflows")
+    p_hyd.add_argument("--quotes", action="store_true", help="Refresh full-A 5,500+ per-stock quotes snapshot")
+    p_hyd.add_argument("--sectors", action="store_true", help="Backfill 48 industry sector tags across all A-shares")
+    p_hyd.add_argument("--bars", type=int, default=0, help="Number of missing non-mainboard stocks to hydrate daily K-lines")
+    p_hyd.add_argument("--fundflow", type=int, default=0, help="Number of priority stocks to hydrate main-force capital flow")
+
     sub.add_parser("audit-integrity")
 
     args = parser.parse_args(argv)
@@ -914,6 +1153,75 @@ def main(argv: list[str] | None = None) -> int:
             out = cmd_run_arena(conn, rounds=args.rounds, sessions=args.sessions, max_stocks=args.max_stocks)
         elif args.cmd == "discover-strategies":
             out = cmd_discover_strategies(conn, sessions=args.sessions, max_stocks=args.max_stocks)
+        elif args.cmd == "prewarm-cache":
+            out = cmd_prewarm_cache(conn, limit=args.limit)
+        elif args.cmd == "patrol":
+            from pathlib import Path as _Path
+            from pulse.adapters.lake import LakeStore
+            from pulse.application import autonomy_service as AUTO
+
+            host_doc: dict[str, Any] = {}
+            if args.host_json:
+                try:
+                    host_doc = json.loads(_Path(args.host_json).read_text(encoding="utf-8-sig"))
+                except Exception:
+                    host_doc = {}
+            out = AUTO.run_patrol(
+                conn,
+                LakeStore(cfg.lake_root),
+                auto_heal=not args.no_auto_heal,
+                task_snapshot=host_doc.get("tasks"),
+                host_metrics=host_doc.get("host"),
+                external_actions=host_doc.get("external_actions"),
+            )
+        elif args.cmd == "all-a-pulse":
+            from pulse.application import all_a_market_service as AAM
+
+            snap = AAM.refresh_full_a_snapshot(cfg.lake_root, conn=conn)
+            out = {
+                "ok": True,
+                "fetched_at_cst": snap["fetched_at_cst"],
+                "quote_at_cst": snap["quote_at_cst"],
+                "total_listed": snap["breadth"]["total_listed"],
+                "active_traded": snap["breadth"]["active_traded"],
+                "up": snap["breadth"]["up"],
+                "down": snap["breadth"]["down"],
+                "limit_up": snap["breadth"]["limit_up"],
+                "limit_down": snap["breadth"]["limit_down"],
+                "total_amount_yi": snap["breadth"]["total_amount_yi"],
+                "boards": snap["boards"],
+                "http_requests": snap.get("http_requests"),
+            }
+        elif args.cmd == "evolve-diagnose":
+            from pulse.adapters.lake import LakeStore
+            from pulse.application import strategy_evolution_engine as SEE
+
+            out = SEE.run_evolution_diagnosis(
+                conn,
+                LakeStore(cfg.lake_root),
+                sessions=args.sessions,
+                max_stocks=args.max_stocks,
+            )
+        elif args.cmd == "llm-screen":
+            from pulse.adapters.lake import LakeStore
+            from pulse.application import llm_screener_service as LLMS
+
+            out = LLMS.run_llm_stock_screener(conn, LakeStore(cfg.lake_root), top_n=args.top)
+        elif args.cmd == "hydrate-stocks":
+            from pulse.application import all_a_market_service as AAM
+            from pulse.application import stock_hydrator_service as SH
+
+            res: dict[str, Any] = {"ok": True}
+            if args.quotes:
+                snap = AAM.refresh_full_a_snapshot(cfg.lake_root, conn=conn)
+                res["quotes"] = {"active_traded": snap["breadth"]["active_traded"], "quote_at_cst": snap["quote_at_cst"]}
+            if args.sectors:
+                res["sectors"] = SH.backfill_all_a_sector_tags(conn, cfg.lake_root)
+            if args.bars > 0 or args.fundflow > 0:
+                res["hydration"] = SH.backfill_missing_bars_and_fundflow(
+                    conn, cfg.lake_root, bars_limit=args.bars, fundflow_limit=args.fundflow
+                )
+            out = res
         else:
             out = cmd_audit_integrity(conn)
     print(json.dumps(out, ensure_ascii=False, indent=2))

@@ -8,3 +8,332 @@
 .bl-facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 6px 0; }
 .bl-facts dt { color: var(--muted); }
 .bl-facts dd { margin: 0; }
+
+/* Real-time Stock-Picking Radar (/live) */
+.ls-hero {
+  background: linear-gradient(135deg, var(--surface) 0%, var(--surface-2) 100%);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--accent);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ls-hero-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ls-pulse-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--up);
+  margin-right: 6px;
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--up) 55%, transparent);
+  animation: ls-pulse 2s infinite;
+}
+
+.ls-pulse-dot.idle {
+  background: var(--accent);
+  animation: none;
+}
+
+@keyframes ls-pulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--up) 55%, transparent); }
+  70% { box-shadow: 0 0 0 7px transparent; }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+
+.ls-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+  gap: 8px;
+}
+
+.ls-metric {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.ls-metric-label {
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+
+.ls-metric-val {
+  font-size: 1.05rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  margin-top: 2px;
+}
+
+.ls-breadth-bar {
+  display: flex;
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--surface-2);
+  gap: 1px;
+}
+
+.ls-breadth-up { background: var(--up); }
+.ls-breadth-flat { background: var(--muted); opacity: 0.5; }
+.ls-breadth-down { background: var(--down); }
+
+.ls-ext-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.ls-ext-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.ls-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ls-filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.ls-input, .ls-select {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 9px;
+  font-size: 0.84rem;
+}
+
+.ls-input { min-width: 210px; flex: 1 1 230px; max-width: 420px; }
+.ls-select { max-width: 100%; }
+.ls-unavailable { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
+.ls-unavailable span { color: var(--muted); font-size: .86rem; }
+
+.ls-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 330px;
+  gap: 14px;
+  align-items: start;
+}
+
+@media (max-width: 1120px) {
+  .ls-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.ls-table-wrap {
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+@media (max-width: 640px) {
+  .ls-hero, .ls-controls, .ls-layout > .card { padding: 12px; }
+  .ls-hero, .ls-hero-top { gap: 8px; }
+  .ls-controls .segmented { width: 100%; }
+  .ls-controls .segmented button { flex: 1 0 auto; min-height: 36px; border-bottom: 1px solid var(--border); }
+  .ls-controls .btn { min-height: 34px; }
+  .ls-input, .ls-select { min-height: 38px; font-size: 16px; }
+  .ls-input { min-width: 0; flex-basis: 100%; max-width: none; }
+  .ls-select { flex: 1 1 132px; min-width: 0; }
+  .ls-select + .ls-select { flex-basis: 166px; }
+  .ls-table :is(td, th):nth-child(2) {
+    position: sticky;
+    left: 0;
+    background: var(--surface);
+    min-width: 130px;
+    box-shadow: 1px 0 var(--border);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ls-pulse-dot { animation: none; }
+}
+
+.ls-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.ls-table th {
+  text-align: left;
+  padding: 8px 8px;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+  font-weight: 600;
+  white-space: nowrap;
+  font-size: 0.78rem;
+}
+
+.ls-table td {
+  padding: 9px 8px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+
+.ls-table tbody tr:hover {
+  background: var(--surface-2);
+}
+
+.ls-num { text-align: right; white-space: nowrap; }
+.ls-up { color: var(--up); font-weight: 700; }
+.ls-down { color: var(--down); font-weight: 700; }
+.ls-flat { color: var(--muted); }
+
+.ls-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ls-feed-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ls-feed-item {
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 8px;
+  font-size: 0.82rem;
+}
+
+.ls-feed-item:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+/* Evolution & Autonomy Ops visuals */
+.evo-bar-track {
+  width: 100%;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.evo-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+
+.evo-bar-fill.boosted { background: var(--up); }
+.evo-bar-fill.dampened { background: var(--down); opacity: 0.8; }
+
+.ops-stage-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+}
+
+.ops-stage-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 10px 12px;
+}
+
+.ops-check-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 10px;
+}
+
+.ops-check-item {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.ops-split {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr));
+  gap: 14px;
+  align-items: start;
+}
+
+/* Broad-based ETF surge & Tech Hardware resonance card */
+.ls-etf-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--accent);
+  border-radius: var(--radius);
+  padding: 12px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.ls-etf-card.surge-good { border-left-color: var(--up); }
+.ls-etf-card.surge-risk { border-left-color: var(--down); }
+
+.ls-etf-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 8px;
+}
+
+.ls-etf-kpi {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 6px 9px;
+}
+
+.ls-etf-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.ls-leader-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 0.78rem;
+  text-decoration: none;
+  color: inherit;
+}
+
+.ls-leader-chip:hover {
+  border-color: var(--accent);
+}

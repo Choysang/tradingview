@@ -18,6 +18,7 @@ import { useAccountContext } from '../hooks/useAccount';
 import { usePinnedPages } from '../hooks/usePinnedPages';
 import { useReleaseSelection, type ReleaseCtx } from '../hooks/useRelease';
 import { useWatchlists } from '../hooks/useUserState';
+import { handleTabListKeyDown } from '../lib/a11y';
 import { RANK_KIND_LABEL, fmtTime } from '../lib/format';
 import { SuggestedCards, WatchCards } from './bf/board/WatchCards';
 import { WatchTape } from './bf/fillm/WatchTape';
@@ -47,9 +48,12 @@ export function HomePage() {
     <div className="page">
       <ReleaseBar rel={rel} displayedReleaseId={rel.release.data?.data.release_id} />
       <div className="notice notice-info">
-        <b>Nexus 2026 五维选股与情报中枢：</b>
-        <span>多源核验消息面 · 国内外宏观/资金映射 · 火速晋升板块备选池 · 正交冠军策略「取其精华、去其糟粕」推荐总榜</span>
-        <Link className="btn btn-small btn-on" to={`/nexus${rel.effectiveReleaseId ? `?release=${rel.effectiveReleaseId}` : ''}`}>进入全域选股中枢 →</Link>
+        <b>实时选股雷达 & Nexus 五维中枢：</b>
+        <span>全市场3,191只盘中实时行情 · 低吸区间实时监控 · 多源交叉核验快讯 · RAPTOR实时调权 · 正交冠军策略排序</span>
+        <span className="chips">
+          <Link className="btn btn-small btn-on" to="/live">打开实时选股雷达 →</Link>
+          <Link className="btn btn-small" to={`/nexus${rel.effectiveReleaseId ? `?release=${rel.effectiveReleaseId}` : ''}`}>全域选股中枢 →</Link>
+        </span>
       </div>
       <nav className="entry-tabs" aria-label="首页入口">
         {ENTRIES.map((e) => (
@@ -60,9 +64,9 @@ export function HomePage() {
       </nav>
       {usesHorizon && (
         <div className="horizon-bar">
-          <div className="segmented" role="tablist" aria-label="期限">
+          <div className="segmented" role="tablist" aria-label="期限" onKeyDown={handleTabListKeyDown}>
             {HORIZONS.map((h) => (
-              <button key={h.key} role="tab" aria-selected={horizon.key === h.key} className={horizon.key === h.key ? 'on' : ''} onClick={() => setParam('h', h.key)}>{h.label}</button>
+              <button key={h.key} type="button" role="tab" aria-selected={horizon.key === h.key} tabIndex={horizon.key === h.key ? 0 : -1} className={horizon.key === h.key ? 'on' : ''} onClick={() => setParam('h', h.key)}>{h.label}</button>
             ))}
           </div>
           <span className="muted small">{horizon.label}：{horizon.hint}。同一只股票在不同期限可能有不同结论。</span>
@@ -111,11 +115,11 @@ function SectorEntry({ rel, horizonKey }: { rel: ReleaseCtx; horizonKey: string 
     <section>
       <SectionTitle title={`板块机会 · ${h.label}`} hint="不同分类口径（行业/概念）各自独立排名，不强行合并；同一股票可属于多个板块。" />
       <div className="horizon-bar">
-        <div className="segmented" role="tablist" aria-label="板块分类">
-          {TAXONOMIES.map((t) => <button key={t.id} role="tab" aria-selected={tax.id === t.id} className={tax.id === t.id ? 'on' : ''} onClick={() => set('tax', t.id)}>{t.label}</button>)}
+        <div className="segmented" role="tablist" aria-label="板块分类" onKeyDown={handleTabListKeyDown}>
+          {TAXONOMIES.map((t) => <button key={t.id} type="button" role="tab" aria-selected={tax.id === t.id} tabIndex={tax.id === t.id ? 0 : -1} className={tax.id === t.id ? 'on' : ''} onClick={() => set('tax', t.id)}>{t.label}</button>)}
         </div>
-        <div className="segmented" role="tablist" aria-label="榜单类型">
-          {(['sector_opportunity_rank', 'sector_attention_rank', 'sector_rising_rank'] as const).map((k) => <button key={k} role="tab" aria-selected={kind === k} className={kind === k ? 'on' : ''} onClick={() => set('kind', k)}>{RANK_KIND_LABEL[k]}</button>)}
+        <div className="segmented" role="tablist" aria-label="榜单类型" onKeyDown={handleTabListKeyDown}>
+          {(['sector_opportunity_rank', 'sector_attention_rank', 'sector_rising_rank'] as const).map((k) => <button key={k} type="button" role="tab" aria-selected={kind === k} tabIndex={kind === k ? 0 : -1} className={kind === k ? 'on' : ''} onClick={() => set('kind', k)}>{RANK_KIND_LABEL[k]}</button>)}
         </div>
       </div>
       {q.isLoading && <Loading />}

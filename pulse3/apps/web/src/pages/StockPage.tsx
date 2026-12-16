@@ -28,6 +28,7 @@ import { useReleaseSelection } from '../hooks/useRelease';
 import { useStrategyCatalog } from '../hooks/useStrategyCatalog';
 import { useTheme } from '../hooks/useTheme';
 import { useAnnotations, useLayout, type ChartTimeframe, type HlineBody } from '../hooks/useUserState';
+import { handleTabListKeyDown } from '../lib/a11y';
 import { deriveBarsParams } from '../lib/barsParams';
 import { fmtPrice, fmtTime, PLAN_STATE_LABEL, ROLE_LABEL, VIEW_KIND_LABEL } from '../lib/format';
 import { gradeOfInstance } from '../lib/grades';
@@ -38,6 +39,7 @@ import type { SubPaneId } from './bf/stock/api';
 import { StockStatsCard } from './bf/stock/StockStatsCard';
 import { AnalogTab } from './bf/fillr/AnalogTab';
 import { SealFactsPanel } from './bf/live/SealClock';
+import { StockDeepDivePanel } from './bf/live/StockDeepDivePanel';
 import { nexusOps } from './bf/nexus/api';
 import {
   NexusActionSummaryCard,
@@ -213,9 +215,9 @@ export function StockPage() {
           <section className="card">
             <SectionTitle title="K线图" right={<DetailsButton title="K线窗口" meta={barsQ.data?.meta} rows={barWindow ? [['window_hash', barWindow.window_hash], ['snapshot_id', barWindow.snapshot_id], ['session_policy_version', barWindow.session_policy_version], ['adjustment', `${barWindow.adjustment_mode} ${barWindow.adjustment_version ?? ''}`], ['window', `${fmtTime(barWindow.start)} ~ ${fmtTime(barWindow.end)}`]] : []} />} />
             <div className="chart-toolbar">
-              <div className="segmented" role="tablist" aria-label="周期">
+              <div className="segmented" role="tablist" aria-label="周期" onKeyDown={handleTabListKeyDown}>
                 {TF_GROUPS.map((g) => g.options.map(([v, label]) => (
-                  <button key={v} role="tab" aria-selected={tf === v} className={tf === v ? 'on' : ''} onClick={() => layout.save({ ...layout.doc, timeframe: v })} title={`${g.label}周期`}>{label}</button>
+                  <button key={v} type="button" role="tab" aria-selected={tf === v} tabIndex={tf === v ? 0 : -1} className={tf === v ? 'on' : ''} onClick={() => layout.save({ ...layout.doc, timeframe: v })} title={`${g.label}周期`}>{label}</button>
                 )))}
               </div>
               <label className="select-label">复权
@@ -226,7 +228,7 @@ export function StockPage() {
               <label className="check"><input type="checkbox" checked={layout.doc.panes.volume} onChange={(e) => layout.save({ ...layout.doc, panes: { ...layout.doc.panes, volume: e.target.checked } })} />成交量</label>
               <label className="check"><input type="checkbox" checked={layout.doc.panes.ma} onChange={(e) => layout.save({ ...layout.doc, panes: { ...layout.doc.panes, ma: e.target.checked } })} />MA</label>
               <label className="check"><input type="checkbox" checked={layout.doc.panes.ema} onChange={(e) => layout.save({ ...layout.doc, panes: { ...layout.doc.panes, ema: e.target.checked } })} />EMA</label>
-              <label className="check"><input type="checkbox" checked={showNexusOverlay} onChange={(e) => setShowNexusOverlay(e.target.checked)} />Nexus买卖锚点与信号</label>
+              <label className="check"><input type="checkbox" checked={showNexusOverlay} onChange={(e) => setShowNexusOverlay(e.target.checked)} />买卖点与信号标注</label>
               <IndicatorControls boll={boll} onBoll={setBoll} sub={sub} onSub={onSub} />
               <button className={`btn btn-small ${drawMode ? 'btn-on' : ''}`} aria-pressed={drawMode} onClick={() => setDrawMode((d) => !d)}>{drawMode ? '点击图上位置画线…' : '画水平线'}</button>
               {layout.saving && <span className="muted small">保存布局…</span>}
@@ -249,6 +251,8 @@ export function StockPage() {
             )}
           </section>
 
+          <StockDeepDivePanel instrumentId={instrumentId} />
+
           {nexusPro && (
             <>
               <NexusActionSummaryCard pro={nexusPro} />
@@ -259,14 +263,14 @@ export function StockPage() {
           )}
 
           <section className="card">
-            <div className="segmented" role="tablist" aria-label="证据与相似情景">
-              <button role="tab" aria-selected={lowerTab === 'evidence'} className={lowerTab === 'evidence' ? 'on' : ''} onClick={() => setLowerTab('evidence')}>四维证据</button>
-              <button role="tab" aria-selected={lowerTab === 'analog'} className={lowerTab === 'analog' ? 'on' : ''} onClick={() => setLowerTab('analog')}>相似情景</button>
+            <div className="segmented" role="tablist" aria-label="证据与相似情景" onKeyDown={handleTabListKeyDown}>
+              <button type="button" role="tab" aria-selected={lowerTab === 'evidence'} tabIndex={lowerTab === 'evidence' ? 0 : -1} className={lowerTab === 'evidence' ? 'on' : ''} onClick={() => setLowerTab('evidence')}>四维证据</button>
+              <button type="button" role="tab" aria-selected={lowerTab === 'analog'} tabIndex={lowerTab === 'analog' ? 0 : -1} className={lowerTab === 'analog' ? 'on' : ''} onClick={() => setLowerTab('analog')}>相似情景</button>
             </div>
             {lowerTab === 'analog' ? <AnalogTab instrumentId={instrumentId} releaseId={wsReleaseId ?? null} /> : (<>
             <SectionTitle title="四个维度的证据" hint="消息、情绪、资金、龙虎榜各自独立呈现，不合成一个分数。" />
-            <div className="segmented" role="tablist" aria-label="证据维度">
-              {EVIDENCE_TABS.map((t) => <button key={t.key} role="tab" aria-selected={layout.doc.evidenceTab === t.key} className={layout.doc.evidenceTab === t.key ? 'on' : ''} onClick={() => layout.save({ ...layout.doc, evidenceTab: t.key })}>{t.label}</button>)}
+            <div className="segmented" role="tablist" aria-label="证据维度" onKeyDown={handleTabListKeyDown}>
+              {EVIDENCE_TABS.map((t) => <button key={t.key} type="button" role="tab" aria-selected={layout.doc.evidenceTab === t.key} tabIndex={layout.doc.evidenceTab === t.key ? 0 : -1} className={layout.doc.evidenceTab === t.key ? 'on' : ''} onClick={() => layout.save({ ...layout.doc, evidenceTab: t.key })}>{t.label}</button>)}
             </div>
             <p className="muted small">{EVIDENCE_TABS.find((t) => t.key === layout.doc.evidenceTab)?.hint}</p>
             {wsReleaseId && layout.doc.evidenceTab === 'news' && <NewsTab instrumentId={instrumentId} releaseId={wsReleaseId} />}

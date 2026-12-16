@@ -162,7 +162,10 @@ def test_capability_routing_rejects_what_the_data_cannot_support():
     assert cap.evaluate(exec_req, reg["bars_legacy_fwd_adjusted_1d"]).outcome == "rejected"
     assert cap.route(exec_req, [reg["bars_legacy_fwd_adjusted_1d"], reg["bars_raw_1d"]]).dataset_id == "bars_raw_1d"
     turnover_req = cap.Requirement("amount_factor", frozenset({cap.DAILY_BARS, cap.TURNOVER_AMOUNT}))
-    assert cap.route(turnover_req, list(reg.values())).outcome == "rejected"  # no registered daily source carries amount
+    assert cap.route(turnover_req, [reg["bars_legacy_fwd_adjusted_1d"], reg["bars_raw_1d"], reg["bars_raw_1d_tencent"]]).outcome == "rejected"
+    assert cap.route(turnover_req, list(reg.values())).dataset_id == "bars_hithink_raw_1d"
+    l2_req = cap.Requirement("orderbook_imbalance", frozenset({cap.FULL_ORDER_EVENTS}))
+    assert cap.route(l2_req, list(reg.values())).outcome == "rejected"  # no registered source carries Level-2 order events
     with pytest.raises(ValueError):
         cap.Capability("x", "s", "e", frozenset({cap.MINUTE_BARS_TRUE_OHLC}), estimated=True)
     assert cap.Capability.from_doc(sampled.to_doc()) == sampled

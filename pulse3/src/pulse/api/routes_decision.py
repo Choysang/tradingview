@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, Request
 
 from pulse.adapters.postgres import decision_repo as repo
 from pulse.adapters.postgres.release import PgAnalysisRelease
-from pulse.api.auth import principal
+from pulse.api.auth import PRIVATE_READ_HEADERS, principal, require_account_read
 from pulse.api.deps import conn_dep
 from pulse.api.envelope import ApiError, meta, respond
 from pulse.application.ports.errors import NotFound
@@ -31,8 +31,16 @@ def _enc(doc: dict) -> str:
 
 def _dec(cursor: str) -> dict:
     try:
-        return json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
-    except Exception as e:  # malformed cursor is a client error, never a silent restart
+        raw = base64.b64decode(cursor + "=" * (-len(cursor) % 4), altchars=b"-_", validate=True)
+        doc = json.loads(raw)
+        if not isinstance(doc, dict) or type(doc.get("a")) is not int or not 0 <= doc["a"] <= 2**31 - 1:
+            raise ValueError("invalid rank")
+        for key in ("r", "rel"):
+            if not isinstance(doc.get(key), str):
+                raise ValueError("missing cursor identity")
+            UUID(doc[key])
+        return doc
+    except (ValueError, RecursionError) as e:  # malformed cursor is a client error, never a silent restart
         raise ApiError(400, "CURSOR_INVALID", "游标无效") from e
 
 
@@ -52,9 +60,9 @@ def _ranking_page(conn, ranking_id: UUID, cursor: str | None, release_id: UUID) 
     after = 0
     if cursor:
         doc = _dec(cursor)
-        if doc.get("r") != str(ranking_id):
+        if doc["r"] != str(ranking_id) or doc["rel"] != str(release_id):
             raise ApiError(409, "CURSOR_RELEASE_MISMATCH", "游标属于另一个排序，需要重新加载")
-        after = int(doc["a"])
+        after = doc["a"]
     data = repo.load_ranking_wire(conn, ranking_id, after_alpha_rank=after, limit=PAGE + 1)
     nxt = None
     if len(data["entries"]) > PAGE:
@@ -161,9 +169,9 @@ def _has_plan_metadata(conn) -> bool:
 @router.get("/accounts/{account_id}/actionability/{actionability_id}")
 def get_account_actionability(account_id: UUID, actionability_id: UUID, request: Request,
                               cursor: str | None = None, conn=Depends(conn_dep)):
-    principal(request)
+    require_account_read(request, conn, account_id)
     data = repo.load_actionability(conn, actionability_id)
     if data is None or str(data.get("account_id")) != str(account_id):
         raise ApiError(404, "NOT_FOUND", "可行动快照不存在")
     return respond("getAccountActionability", data,
-                   meta(release_id=data["release_id"], actionability_id=actionability_id))
+                   meta(release_id=data["release_id"], actionability_id=actionability_id), headers=PRIVATE_READ_HEADERS)

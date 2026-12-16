@@ -7,20 +7,19 @@ import uuid
 import psycopg
 import pytest
 
+import pg_fixture_util as PG
 from pulse.adapters.postgres import migrate
 
 pytestmark = pytest.mark.pg
-ADMIN = os.environ.get("PULSE_TEST_ADMIN_DSN", "postgresql://postgres@127.0.0.1:55432/postgres")
 
 
 @pytest.fixture
 def scratch_db():
-    name = f"pulse_mig_{uuid.uuid4().hex[:10]}"
-    with psycopg.connect(ADMIN, autocommit=True) as c:
-        c.execute(f'create database "{name}"')
-    yield psycopg.conninfo.make_conninfo(ADMIN, dbname=name)
-    with psycopg.connect(ADMIN, autocommit=True) as c:
-        c.execute(f'drop database if exists "{name}" with (force)')
+    name, dsn = PG.make_empty_db("pulse_mig")
+    try:
+        yield dsn
+    finally:
+        PG.drop_db(name)
 
 
 def test_migration_order_is_core_ledger_sources_integration_then_w02(pg_dsn):

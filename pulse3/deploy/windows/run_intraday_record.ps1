@@ -29,7 +29,7 @@ if ($cst.DayOfWeek -in @([DayOfWeek]::Saturday, [DayOfWeek]::Sunday)) { exit 0 }
 $day = $cst.ToString('yyyy-MM-dd')
 $log = "$root\logs\intraday_record_$day.log"
 Add-Content $log "== $(Get-Date -Format s) intraday-record start"
-& $py -m pulse.workers.ingest intraday-record --universe --until 15:33 --source tencent *>> $log
+& $py -m pulse.workers.ingest intraday-record --universe --until 15:33 --source tencent --flush-every 1 *>> $log
 $code = $LASTEXITCODE
 Add-Content $log "== $(Get-Date -Format s) intraday-record exit $code"
 if ($code -eq 0 -or $code -eq 2) {

@@ -9,7 +9,7 @@ Invariants:
   position's ``mark_quality_status`` is ``invalid``;
 * ``withdrawable_cash_cny`` is null: the withdrawal channel policy is not modelled;
 * a historical version is replayed from events, never read from the mutable current projection.
-Not covered: account ownership (single tenant: any valid principal), non-bar valuation snapshots, quote marks.
+Site members need an active read grant. Non-bar valuation snapshots and quote marks are not covered.
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from fastapi import APIRouter, Depends, Request
 
 from pulse.adapters.postgres import market_repo
 from pulse.adapters.postgres.ledger_repo import LedgerRepo, instrument_uuid
-from pulse.api.auth import principal
+from pulse.api.auth import PRIVATE_READ_HEADERS, principal, require_account_read
 from pulse.api.deps import conn_dep
 from pulse.api.envelope import ApiError, meta, respond
 from pulse.domain.execution import LedgerReducer
@@ -31,13 +31,12 @@ VALUATION_POLICY_VERSION = "last-raw-close-in-snapshot-v1"
 ZERO = Decimal(0)
 
 
-def _replay(conn, account_id: UUID, version: int) -> LedgerReducer:
-    head = conn.execute("SELECT current_sequence FROM execution.account_head WHERE account_id=%s", (account_id,)).fetchone()
-    if head is None:
+def _replay(conn, account_id: UUID, version: int, head: dict) -> LedgerReducer:
+    if head["current_sequence"] is None:
         raise ApiError(404, "NOT_FOUND", "账户不存在")
     if version > head["current_sequence"]:
         raise ApiError(409, "ACCOUNT_VERSION_UNKNOWN", f"账户当前版本是 {head['current_sequence']}，没有版本 {version}")
-    events = [e for e in LedgerRepo(conn).events(account_id) if e["sequence"] <= version]
+    events = LedgerRepo(conn).events(account_id, through=version)
     if not events or events[0]["kind"] != "opening":
         raise ApiError(404, "NOT_FOUND", "账户没有开户事件")
     ledger = LedgerReducer(**events[0]["payload"])
@@ -46,39 +45,64 @@ def _replay(conn, account_id: UUID, version: int) -> LedgerReducer:
     return ledger
 
 
-def _mark(conn, snapshot_id: UUID, instrument_id: UUID, ledger_day) -> tuple[Decimal, str] | None:
-    """Latest non-null raw daily close of the instrument inside the valuation snapshot on or before the ledger day
-    (a later bar is the future of this account version), with its quality."""
-    row = conn.execute(
-        "SELECT close_price_raw, quality_status, is_final FROM market.bar_projection WHERE snapshot_id=%s AND instrument_id=%s"
-        " AND timeframe='1d' AND close_price_raw IS NOT NULL AND trade_date <= %s"
-        " ORDER BY trade_date DESC, bar_open_time DESC LIMIT 1",
-        (snapshot_id, instrument_id, ledger_day)).fetchone()
-    if row is None:
-        return None
-    return row["close_price_raw"], (row["quality_status"] if row["is_final"] else "partial")
+def _marks(conn, snapshot_id: UUID, instruments: dict[str, UUID], ledger_day) -> dict[str, tuple[Decimal, str] | None]:
+    """Use the snapshot/instrument/date index to find one eligible close per holding in one round trip."""
+    if not instruments:
+        return {}
+    # PostgreSQL can fold a single VALUES row into the indexed lookup. Keep one
+    # stable array query for larger portfolios. Only the SQL literals vary.
+    if len(instruments) == 1:
+        source, ids = "(VALUES (%s::uuid))", next(iter(instruments.values()))
+    else:
+        source, ids = "unnest(%s::uuid[])", list(instruments.values())
+    rows = conn.execute(
+        f"""SELECT held.iid, bar.close_price_raw, bar.quality_status, bar.is_final
+           FROM {source} AS held(iid)
+           CROSS JOIN LATERAL (
+               SELECT close_price_raw, quality_status, is_final
+               FROM market.bar_projection
+               WHERE snapshot_id = %s AND instrument_id = held.iid AND timeframe = '1d'
+                 AND close_price_raw IS NOT NULL AND trade_date <= %s
+               ORDER BY trade_date DESC, bar_open_time DESC LIMIT 1
+           ) AS bar""",
+        (ids, snapshot_id, ledger_day),
+    )
+    by_id = {r["iid"]: (r["close_price_raw"], r["quality_status"] if r["is_final"] else "partial") for r in rows}
+    return {symbol: by_id.get(iid) for symbol, iid in instruments.items()}
 
 
 def project_account(conn, account_id: UUID, version: int, snapshot_id: UUID) -> tuple[dict, list[str]]:
-    manifest = market_repo.get_manifest(conn, snapshot_id)
-    if manifest is None:
+    data, missing, _ = _projection(conn, account_id, version, snapshot_id)
+    return data, missing
+
+
+def _projection(conn, account_id: UUID, version: int, snapshot_id: UUID) -> tuple[dict, list[str], dict]:
+    # A missing account must still allow the snapshot readiness check to run first.
+    head = conn.execute(
+        """SELECT m.snapshot_id, m.dataset_id, m.manifest_version, m.content_hash, m.manifest_state,
+                  h.current_sequence, h.ledger_policy_version, h.numeric_policy_version
+           FROM market.dataset_manifest m
+           LEFT JOIN execution.account_head h ON h.account_id = %s
+           WHERE m.snapshot_id = %s""",
+        (account_id, snapshot_id),
+    ).fetchone()
+    if head is None:
         raise ApiError(404, "NOT_FOUND", "估值快照不存在")
-    if manifest["manifest_state"] != "READY":
+    if head["manifest_state"] != "READY":
         raise ApiError(409, "SNAPSHOT_NOT_READY", "估值快照尚未发布")
-    ledger = _replay(conn, account_id, version)
-    head = conn.execute("SELECT ledger_policy_version, numeric_policy_version FROM execution.account_head WHERE account_id=%s",
-                        (account_id,)).fetchone()
-    marks = {s: _mark(conn, snapshot_id, instrument_uuid(s), ledger.day) for s, h in ledger.holdings.items() if h.quantity}
+    ledger = _replay(conn, account_id, version, head)
+    instruments = {s: instrument_uuid(s) for s, h in ledger.holdings.items() if h.quantity}
+    marks = _marks(conn, snapshot_id, instruments, ledger.day)
     try:                                               # all money math is the ledger's: NAV is None while any mark is missing
         snap = ledger.snapshot_partial({s: None if m is None else m[0] for s, m in marks.items()})
     except AssertionError as e:
         raise ApiError(500, "LEDGER_IDENTITY_BROKEN", "账户净值恒等式不成立", retryable=False) from e
-    missing = [str(instrument_uuid(s)) for s in snap["missing_marks"]]
+    missing = [str(instruments[s]) for s in snap["missing_marks"]]
     positions = []
     for symbol, p in snap["positions"].items():
         mark = marks[symbol]
         positions.append({
-            "instrument_id": instrument_uuid(symbol), "quantity_shares": p["quantity"], "sellable_quantity_shares": p["sellable"],
+            "instrument_id": instruments[symbol], "quantity_shares": p["quantity"], "sellable_quantity_shares": p["sellable"],
             "reserved_sell_quantity_shares": p["reserved_sell"], "cost_basis_cny": p["cost"],
             "mark_price_raw": None if mark is None else mark[0], "market_value_cny": p["market_value"],
             "mark_quality_status": "invalid" if mark is None else mark[1]})
@@ -96,18 +120,17 @@ def project_account(conn, account_id: UUID, version: int, snapshot_id: UUID) -> 
         "realized_gross_cny": realized, "dividend_income_cny": income, "pnl_from_cost_origin_cny": pnl, "cost_basis_cny": cost,
         "unrealized_cny": unrealized, "transaction_cost_cny": fees, "withholding_tax_cny": tax,
         "net_external_capital_cny": capital, "positions": positions}
-    return data, missing
+    return data, missing, head
 
 
 @router.get("/accounts/{account_id}")
 def get_account_projection(account_id: UUID, account_version: int, valuation_snapshot_id: UUID, request: Request,
                            conn=Depends(conn_dep)):
-    principal(request)
+    require_account_read(request, conn, account_id)
     if account_version < 0:
         raise ApiError(400, "BAD_REQUEST", "请求参数无效", field_errors=[
             {"path": "/account_version", "code": "minimum", "message": "account_version 不能为负"}])
-    data, missing = project_account(conn, account_id, account_version, valuation_snapshot_id)
-    manifest = market_repo.get_manifest(conn, valuation_snapshot_id)
+    data, missing, manifest = _projection(conn, account_id, account_version, valuation_snapshot_id)
     held = len(data["positions"])
     warnings = [{"code": "MARK_MISSING", "message": f"{len(missing)} 个持仓在估值快照中没有收盘价，净值与浮动盈亏保持为空",
                  "affected_component": "valuation", "evidence_ref": ",".join(missing)}] if missing else []
@@ -115,7 +138,7 @@ def get_account_projection(account_id: UUID, account_version: int, valuation_sna
         quality_status="partial" if missing else "valid", input_snapshot_refs=[market_repo.snapshot_ref(manifest)],
         warnings=warnings, freshness_state="not_expected",
         coverage={"policy_version": VALUATION_POLICY_VERSION, "expected_count": held, "observed_count": held - len(missing),
-                  "missing_count": len(missing), "unverifiable_reasons": []}))
+                  "missing_count": len(missing), "unverifiable_reasons": []}), headers=PRIVATE_READ_HEADERS)
 
 
 @router.get("/analysis-runs/{model_run_id}")
@@ -139,4 +162,3 @@ def get_model_run(model_run_id: UUID, request: Request, conn=Depends(conn_dep)):
         warns.append({"code": "RUN_NOT_PUBLISHABLE", "message": f"该分析结果的发布资格是 {r['publication_eligibility']}",
                       "affected_component": "analysis_run", "evidence_ref": None})
     return respond("getModelRun", data, meta(warnings=warns, quality_status="valid" if r["run_state"] == "succeeded" else "partial"))
-

@@ -4,9 +4,8 @@
  * reads that the generated core client does not know. Same error handling as the ext-B client: a non-2xx is an ApiError, network failure is status 0.
  * Money / ratios are decimal strings; a missing value is null (shown as 缺失, never 0). The browser only draws what the server computed.
  */
-import { ApiError } from '../../../api/client';
-import type { Envelope, ErrorBody, ResponseMeta } from '../../../api/types';
-import { API_ORIGIN } from '../../../config';
+import { extRequest } from '../../../api/extHttp';
+import type { Envelope } from '../../../api/types';
 
 export type Dimension = 'trend' | 'liquidity' | 'sentiment' | 'style';
 export type ExitReason = 'stop_loss' | 'take_profit' | 'trailing_stop' | 'chandelier' | 'below_ma5' | 'stall' | 'bias' | 'shadow' | 'scale_out' | 'holding_days' | 'unknown';
@@ -39,25 +38,8 @@ export interface ExperimentItem {
 export interface ExperimentArchive { items: ExperimentItem[]; page: { next_cursor: string | null; limit: number }; order: string }
 export interface ArchiveFilter { instance_id?: string; purpose?: RunPurpose | ''; status?: RunState | '' }
 
-type ErrBody = { error?: ErrorBody; meta?: ResponseMeta } | null;
-
-async function get<T>(path: string, query: Record<string, string | number | undefined | null>, signal?: AbortSignal): Promise<Envelope<T>> {
-  const sp = new URLSearchParams();
-  for (const [k, v] of Object.entries(query)) if (v !== undefined && v !== null && v !== '') sp.append(k, String(v));
-  const qs = sp.toString();
-  let res: Response;
-  try {
-    res = await fetch(`${API_ORIGIN}/v1/x/bf/research/${path}${qs ? `?${qs}` : ''}`, { method: 'GET', headers: { Accept: 'application/json' }, credentials: 'same-origin', signal });
-  } catch (e) {
-    if (e instanceof DOMException && e.name === 'AbortError') throw e;
-    throw new ApiError(0, null, '网络不可用或服务无响应');
-  }
-  let body: unknown = null;
-  try { body = await res.json(); } catch { body = null; }
-  if (!res.ok) throw new ApiError(res.status, typeof body === 'object' && body !== null ? (body as ErrBody) : null);
-  if (typeof body !== 'object' || body === null || !('data' in body)) throw new ApiError(res.status, null, '服务返回了无法识别的内容');
-  return body as Envelope<T>;
-}
+const get = <T>(path: string, query: Record<string, string | number | undefined | null>, signal?: AbortSignal): Promise<Envelope<T>> =>
+  extRequest<T>('GET', `/v1/x/bf/research/${path}`, { query, omitEmpty: true, signal });
 
 export const bfResearch = {
   playbookReplay: (catalogId: string, tradesLimit = 50, signal?: AbortSignal) => get<PlaybookReplay>('playbook-replay', { catalog_id: catalogId, trades_limit: tradesLimit }, signal),

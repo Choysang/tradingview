@@ -6,6 +6,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import { EmptyState, ErrorState, Loading } from '../../../components/States';
+import { handleTabListKeyDown } from '../../../lib/a11y';
 import { CATALOG } from '../../ext/b/helpers';
 import type { Dimension } from './api';
 import { bfResearch } from './api';
@@ -23,8 +24,8 @@ export function RegimeHeatmapView() {
   const nameOf = (id: string): string => CATALOG.playbooks.find((p) => p.id === id)?.name ?? id;
   return (
     <section className="bfr" aria-label="战法与市场环境热力表">
-      <div className="segmented" role="tablist" aria-label="环境维度">
-        {hm.columns.map((c) => <button key={c.dimension} role="tab" aria-selected={dim === c.dimension} className={dim === c.dimension ? 'on' : ''} onClick={() => setDim(c.dimension)}>{c.label}</button>)}
+      <div className="segmented" role="tablist" aria-label="环境维度" onKeyDown={handleTabListKeyDown}>
+        {hm.columns.map((c) => <button key={c.dimension} role="tab" aria-selected={dim === c.dimension} tabIndex={dim === c.dimension ? 0 : -1} className={dim === c.dimension ? 'on' : ''} onClick={() => setDim(c.dimension)}>{c.label}</button>)}
       </div>
       <p className="muted small">{hm.note}</p>
       <div className="scroll">

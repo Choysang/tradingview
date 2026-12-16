@@ -13,9 +13,20 @@ if (Test-Path $bk) { throw "backup $bk exists; choose a new round name" }
 New-Item -ItemType Directory -Force $bk | Out-Null
 if (Test-Path "$root\app") { Copy-Item "$root\app" "$bk\app" -Recurse -Exclude '.venv' }
 
+$resumeRecorders = @()
+foreach ($rec in @('Pulse3NewsRecord','Pulse3IntradayRecord','Pulse3ExtRecord')) {
+    $rt = Get-ScheduledTask -TaskName $rec -ErrorAction SilentlyContinue
+    if ($rt -and $rt.State -eq 'Running') {
+        $resumeRecorders += $rec
+        Stop-ScheduledTask -TaskName $rec -ErrorAction SilentlyContinue
+    }
+}
 Get-ScheduledTask -TaskName Pulse3Api -ErrorAction SilentlyContinue | Stop-ScheduledTask
 $p = Get-NetTCPConnection -LocalPort 8200 -State Listen -ErrorAction SilentlyContinue | Select -First 1
 if ($p) { Stop-Process -Id $p.OwningProcess -Force }
+# Release any remaining python.exe locked inside .venv so Windows uv sync never hits os error 5
+Get-Process python -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$root\app\.venv*" } | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 2
 
 $venv = "$root\app\.venv"
 if (Test-Path "$root\app") { Get-ChildItem "$root\app" -Exclude '.venv' | Remove-Item -Recurse -Force }
@@ -47,7 +58,7 @@ $rc = Native { & "$root\app\.venv\Scripts\python.exe" -m pulse.workers.lab impor
 if ($rc[-1] -ne 0) { throw "ledger import failed" }
 Remove-Item Env:PGPASSWORD
 
-Copy-Item "$root\app\deploy\windows\run_api.ps1", "$root\app\deploy\windows\run_daily.ps1", "$root\app\deploy\windows\run_intraday_import.ps1", "$root\app\deploy\windows\run_news_import.ps1", "$root\app\deploy\windows\run_fwdlog.ps1", "$root\app\deploy\windows\run_e101_plan.ps1", "$root\app\deploy\windows\run_jobs.ps1", "$root\app\deploy\windows\run_tape.ps1", "$root\app\deploy\windows\run_weekly.ps1", "$root\app\deploy\windows\set_openai_key.ps1", "$root\app\deploy\windows\cutover.ps1", "$root\app\deploy\windows\run_intraday_record.ps1", "$root\app\deploy\windows\run_ext_record.ps1", "$root\app\deploy\windows\run_news_record.ps1", "$root\app\deploy\windows\run_refdata.ps1", "$root\app\deploy\windows\run_sync_jobs.ps1", "$root\app\deploy\windows\refdata_switch.ps1", "$root\app\deploy\windows\retire_legacy.ps1", "$root\app\deploy\windows\pulse3_env.ps1" $root -Force
+Copy-Item "$root\app\deploy\windows\deploy_app.ps1", "$root\app\deploy\windows\run_api.ps1", "$root\app\deploy\windows\run_daily.ps1", "$root\app\deploy\windows\run_intraday_import.ps1", "$root\app\deploy\windows\run_news_import.ps1", "$root\app\deploy\windows\run_fwdlog.ps1", "$root\app\deploy\windows\run_e101_plan.ps1", "$root\app\deploy\windows\run_jobs.ps1", "$root\app\deploy\windows\run_tape.ps1", "$root\app\deploy\windows\run_weekly.ps1", "$root\app\deploy\windows\set_openai_key.ps1", "$root\app\deploy\windows\set_gemini_key.ps1", "$root\app\deploy\windows\set_hithink_key.ps1", "$root\app\deploy\windows\cutover.ps1", "$root\app\deploy\windows\run_intraday_record.ps1", "$root\app\deploy\windows\run_ext_record.ps1", "$root\app\deploy\windows\run_news_record.ps1", "$root\app\deploy\windows\run_refdata.ps1", "$root\app\deploy\windows\run_hithink.ps1", "$root\app\deploy\windows\run_sync_jobs.ps1", "$root\app\deploy\windows\refdata_switch.ps1", "$root\app\deploy\windows\retire_legacy.ps1", "$root\app\deploy\windows\run_nexus_intel.ps1", "$root\app\deploy\windows\run_patrol.ps1", "$root\app\deploy\windows\run_all_a_market.ps1", "$root\app\deploy\windows\pulse3_env.ps1" $root -Force
 $ps = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
 if (-not (Get-ScheduledTask -TaskName Pulse3Api -ErrorAction SilentlyContinue)) {
     $a = New-ScheduledTaskAction -Execute $ps -Argument "-NoProfile -ExecutionPolicy Bypass -File $root\run_api.ps1"
@@ -103,7 +114,7 @@ foreach ($pt in @(@{ Name = 'Pulse3E101PlanR'; Kind = 'r'; At = '09:00' }, @{ Na
 # Queued-job runner: every 5 minutes, all day (web commands only enqueue).
 if (-not (Get-ScheduledTask -TaskName Pulse3Jobs -ErrorAction SilentlyContinue)) {
     $a = New-ScheduledTaskAction -Execute $ps -Argument "-NoProfile -ExecutionPolicy Bypass -File $root\run_jobs.ps1"
-    $t = New-ScheduledTaskTrigger -Once -At 00:00 -RepetitionInterval (New-TimeSpan -Minutes 5)
+    $t = New-ScheduledTaskTrigger -Once -At 00:00 -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Days 3650)
     $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -MultipleInstances IgnoreNew -StartWhenAvailable
     Register-ScheduledTask -TaskName Pulse3Jobs -Action $a -Trigger $t -Settings $s -User SYSTEM -RunLevel Highest | Out-Null
 }
@@ -115,12 +126,49 @@ if (-not (Get-ScheduledTask -TaskName Pulse3Tape -ErrorAction SilentlyContinue))
     $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 4) -MultipleInstances IgnoreNew
     Register-ScheduledTask -TaskName Pulse3Tape -Action $a -Trigger $t -Settings $s -User SYSTEM -RunLevel Highest | Out-Null
 }
-# Weekly research refresh: Saturday 09:00.
+# Weekly research refresh: Saturday 09:00, resumed Sunday 09:00 with the same weekly key (52 playbooks + 6 factors take ~9h;
+# on 2026-11-28 the run was killed after 26 items). 12h limit; the Sunday run only executes items the Saturday run did not finish.
+$ws = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 12) -MultipleInstances IgnoreNew -StartWhenAvailable
+$wt = @((New-ScheduledTaskTrigger -Weekly -DaysOfWeek Saturday -At 09:00), (New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At 09:00))
 if (-not (Get-ScheduledTask -TaskName Pulse3Weekly -ErrorAction SilentlyContinue)) {
     $a = New-ScheduledTaskAction -Execute $ps -Argument "-NoProfile -ExecutionPolicy Bypass -File $root\run_weekly.ps1"
-    $t = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Saturday -At 09:00
-    $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 4) -StartWhenAvailable
-    Register-ScheduledTask -TaskName Pulse3Weekly -Action $a -Trigger $t -Settings $s -User SYSTEM -RunLevel Highest | Out-Null
+    Register-ScheduledTask -TaskName Pulse3Weekly -Action $a -Trigger $wt -Settings $ws -User SYSTEM -RunLevel Highest | Out-Null
+} else {
+    Set-ScheduledTask -TaskName Pulse3Weekly -Trigger $wt -Settings $ws | Out-Null
+}
+# Nexus 2026 live intelligence cross-verification & RAPTOR real-time tilts: daily 08:30-22:00 every 10 minutes (<= 1 req/s/host).
+if (-not (Get-ScheduledTask -TaskName Pulse3NexusIntel -ErrorAction SilentlyContinue)) {
+    $a = New-ScheduledTaskAction -Execute $ps -Argument "-NoProfile -ExecutionPolicy Bypass -File $root\run_nexus_intel.ps1 -Mode intel"
+    $t = New-ScheduledTaskTrigger -Daily -At 08:30
+    $t.Repetition = (New-ScheduledTaskTrigger -Once -At 08:30 -RepetitionInterval (New-TimeSpan -Minutes 10) -RepetitionDuration (New-TimeSpan -Hours 13 -Minutes 30)).Repetition
+    $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 8) -MultipleInstances IgnoreNew
+    Register-ScheduledTask -TaskName Pulse3NexusIntel -Action $a -Trigger $t -Settings $s -User SYSTEM -RunLevel Highest | Out-Null
+}
+# Nexus 2026 empirical Swiss-Glicko2 Arena, AlphaPROBE discovery & workbench cache prewarm: weekdays 20:35 + Saturday 08:30.
+if (-not (Get-ScheduledTask -TaskName Pulse3NexusArena -ErrorAction SilentlyContinue)) {
+    $a = New-ScheduledTaskAction -Execute $ps -Argument "-NoProfile -ExecutionPolicy Bypass -File $root\run_nexus_intel.ps1 -Mode arena"
+    $t1 = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At 20:35
+    $t2 = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Saturday -At 08:30
+    $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 2) -MultipleInstances IgnoreNew -StartWhenAvailable
+    Register-ScheduledTask -TaskName Pulse3NexusArena -Action $a -Trigger @($t1, $t2) -Settings $s -User SYSTEM -RunLevel Highest | Out-Null
+}
+# 24x7 self-patrol & self-healing watchdog: every 30 minutes all day.
+if (-not (Get-ScheduledTask -TaskName Pulse3Patrol -ErrorAction SilentlyContinue)) {
+    $a = New-ScheduledTaskAction -Execute $ps -Argument "-NoProfile -ExecutionPolicy Bypass -File $root\run_patrol.ps1"
+    $t = New-ScheduledTaskTrigger -Once -At 00:00 -RepetitionInterval (New-TimeSpan -Minutes 30) -RepetitionDuration (New-TimeSpan -Days 3650)
+    $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -MultipleInstances IgnoreNew -StartWhenAvailable
+    Register-ScheduledTask -TaskName Pulse3Patrol -Action $a -Trigger $t -Settings $s -User SYSTEM -RunLevel Highest | Out-Null
+}
+# Full-A 5,500+ real-time market breadth & 6 major indices: weekdays 09:25-15:10 every 3 minutes (skips lunch break inside script; <=1 req/s Sina MoneyCenter).
+$allATrig = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At 09:25
+$allATrig.Repetition = (New-ScheduledTaskTrigger -Once -At 09:25 -RepetitionInterval (New-TimeSpan -Minutes 3) -RepetitionDuration (New-TimeSpan -Minutes 345)).Repetition
+$allASet = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 6) -MultipleInstances IgnoreNew
+if (-not (Get-ScheduledTask -TaskName Pulse3AllAMarket -ErrorAction SilentlyContinue)) {
+    $a = New-ScheduledTaskAction -Execute $ps -Argument "-NoProfile -ExecutionPolicy Bypass -File $root\run_all_a_market.ps1"
+    Register-ScheduledTask -TaskName Pulse3AllAMarket -Action $a -Trigger $allATrig -Settings $allASet -User SYSTEM -RunLevel Highest | Out-Null
+} else {
+    Set-ScheduledTask -TaskName Pulse3AllAMarket -Trigger $allATrig -Settings $allASet | Out-Null
 }
 Start-ScheduledTask -TaskName Pulse3Api
+foreach ($rec in $resumeRecorders) { Start-ScheduledTask -TaskName $rec -ErrorAction SilentlyContinue }
 Write-Output "deployed $Round"

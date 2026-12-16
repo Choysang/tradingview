@@ -90,9 +90,106 @@ def test_account_projection_errors(client, db, pg_dsn, monkeypatch):
     assert client.get(f"/v1/accounts/{uuid4()}", params=ok).status_code == 404
     assert client.get(f"/v1/accounts/{acct}", params={**ok, "valuation_snapshot_id": uuid4()}).status_code == 404
     pending = seed_manifest(db, "bars", {}, state="COMMITTED_UNPUBLISHED")
+    both = client.get(f"/v1/accounts/{uuid4()}", params={**ok, "valuation_snapshot_id": pending})
+    assert both.status_code == 409 and both.json()["error"]["code"] == "SNAPSHOT_NOT_READY"
     r = client.get(f"/v1/accounts/{acct}", params={**ok, "valuation_snapshot_id": pending})
     assert r.status_code == 409 and r.json()["error"]["code"] == "SNAPSHOT_NOT_READY"
     assert client.get(f"/v1/accounts/{acct}", params={**ok, "account_version": -1}).status_code == 400
     monkeypatch.delenv("PULSE_DEV_PRINCIPAL")
     denied = client.get(f"/v1/accounts/{acct}", params=ok)
     assert denied.status_code == 403 and denied.json()["error"]["code"] == "AUTH_REQUIRED"
+
+
+@pytest.mark.pg
+def test_batched_marks_use_only_history_and_keep_missing_positions(db):
+    from pulse.api.routes_account import project_account
+
+    days = weekdays(date(2026, 10, 5), 6)
+    snap = seed_manifest(db, "bars", raw_coverage(days[0], days[-1]))
+    full, partial, future = [seed_instrument(db, str(600043 + n)) for n in range(3)]
+    seed_daily_bars(db, full, snap, days)
+    seed_daily_bars(db, partial, snap, days[:3], turnover=False)
+    seed_daily_bars(db, future, snap, days[-1:])
+    db.autocommit = True  # LedgerRepo owns the transaction for each write.
+    acct = uuid4()
+    LedgerRepo(db).create_account(acct, {
+        "trading_day": DAY, "opening_cash": "5000", "sale_proceeds_reusable": True,
+        "positions": {str(iid): {"quantity": 100, "cost": "1000"} for iid in (full, partial, future)},
+    }, CTX)
+
+    class CountReads:
+        def __init__(self):
+            self.queries = []
+            self.autocommit = db.autocommit
+
+        def execute(self, sql, params):
+            self.queries.append(sql)
+            return db.execute(sql, params)
+
+    conn = CountReads()
+    data, missing = project_account(conn, acct, 0, snap)
+    assert len(conn.queries) == 3
+    assert sum("market.bar_projection" in sql for sql in conn.queries) == 1
+    assert missing == [str(future)] and data["nav_cny"] is None
+    marks = {p["instrument_id"]: (p["mark_price_raw"], p["mark_quality_status"]) for p in data["positions"]}
+    assert marks == {full: (Decimal("14.5"), "valid"), partial: (Decimal("12.5"), "partial"), future: (None, "invalid")}
+    # One-instrument and batch plans must use the same cutoff, quality and null rules.
+    from pulse.api.routes_account import _marks
+
+    for iid, expected in marks.items():
+        single = _marks(conn, snap, {"symbol": iid}, date.fromisoformat(DAY))
+        assert single == {"symbol": None if iid == future else expected}
+    assert _marks(conn, snap, {}, date.fromisoformat(DAY)) == {}
+    assert len(conn.queries) == 6
+
+
+@pytest.mark.pg
+def test_member_read_grant_is_checked_on_each_account_view(client, db, pg_dsn, monkeypatch):
+    import secrets
+
+    from fastapi import Request
+
+    from api_seed import projection, publish
+    from pulse.api import site_auth
+    from pulse.api.auth import principal
+    from pulse.application import portfolio_service
+
+    iid = seed_instrument(db, "600047")
+    account = open_account(pg_dsn, iid)
+    snap = valuation(db, iid)
+    release = publish(db)
+    projection(db, iid, release, view="account_holding", scope=str(account))
+    member = {"username": "reader", "role": "member", "enabled": True, "password_hash": secrets.token_hex(32)}
+    key = secrets.token_bytes(32)
+    monkeypatch.setattr(site_auth, "credentials", lambda: ("unused", key))
+    monkeypatch.setattr(site_auth, "load_users_map", lambda **kw: {"reader": member})
+    client.cookies.set(site_auth.COOKIE, site_auth.issue_for_user(key, member))
+    pid = principal(Request({"type": "http", "state": {"site_user": member}}))
+    headers = {"X-Forwarded-For": "203.0.113.9", "X-Forwarded-Proto": "https"}
+    views = [
+        (f"/v1/accounts/{account}", {"account_version": 0, "valuation_snapshot_id": snap}),
+        (f"/v1/stocks/{iid}/workspace", {"account_id": account, "view_kind": "account_holding", "release_id": release}),
+    ]
+    denied = views + [
+        (f"/v1/accounts/{account}/actionability/{uuid4()}", {}),
+        ("/v1/x/query-market-today", {"account_id": account, "release_id": release}),
+    ]
+
+    def assert_denied():
+        for url, params in denied:
+            response = client.get(url, params=params, headers=headers)
+            assert response.status_code == 404
+            assert response.json()["error"]["message"] == "账户不存在"
+
+    assert_denied()
+    portfolio_service.grant(db, pid, account, "read")
+    db.commit()
+    for url, params in views:
+        response = client.get(url, params=params, headers=headers)
+        assert response.status_code == 200, response.text
+        assert "no-store" in response.headers["cache-control"]
+    portfolio_service.grant(db, pid, account, "read", revoke=True)
+    db.commit()
+    assert_denied()
+    # The trusted local admin retains access for existing single-site deployments.
+    assert client.get(views[0][0], params=views[0][1]).status_code == 200

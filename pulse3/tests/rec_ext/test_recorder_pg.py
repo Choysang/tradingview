@@ -61,6 +61,7 @@ class Net:
 
 
 def setup(conn, lake, legacy_root, start_cst: datetime, cadence: R.Cadence | None = None, **kw):
+    kw.setdefault("min_free_gb", 0.0)
     world = World(start_cst)
     net = Net(world)
     svc = B.LiveService(conn, lake, LegacyRecordings(legacy_root), clock=world.now)

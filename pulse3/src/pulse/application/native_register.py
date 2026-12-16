@@ -20,6 +20,7 @@ of the recorder provide it, and a stock without one has no cap: unknown, never 0
 from __future__ import annotations
 
 import hashlib
+import uuid
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
@@ -185,9 +186,106 @@ def publish_native_caps(svc: DataService, lake: LakeStore, *, as_of: datetime | 
                              watermark=max(frame["available_at"].to_list()))
 
 
+_TAG_NS = uuid.UUID("a4b8c2d1-6f3e-4a9b-8c1d-5e7f902a3b4c")
+
+
+def sync_native_sector_tags(conn, lake: LakeStore, now: datetime) -> dict[str, int]:
+    """Sync latest ``sector_membership_native_boards_industry`` into ``core.instrument_tag`` (idempotent, PIT)."""
+    man = B._ready_manifest(conn, C.MEMBERSHIP_DATASETS["industry"], None)
+    if man is None:
+        return {"seen": 0, "inserted": 0, "updated": 0}
+    df = lake.read_snapshot_frames(man["content_hash"])
+    if df is None or df.height == 0:
+        return {"seen": 0, "inserted": 0, "updated": 0}
+
+    tax_id = B.TAXONOMY_ID
+    tax_ver = 1
+    ev_ref = f"native_boards_industry:{str(man['content_hash'])[:16]}"
+
+    known_insts = {
+        str(r["instrument_id"])
+        for r in conn.execute("SELECT instrument_id FROM core.instrument WHERE instrument_type='equity'").fetchall()
+    }
+    known_nodes = {
+        str(r["node_id"])
+        for r in conn.execute(
+            "SELECT node_id FROM core.taxonomy_node WHERE taxonomy_id=%s AND taxonomy_version=%s",
+            (tax_id, tax_ver),
+        ).fetchall()
+    }
+    active_tags = {
+        str(r["instrument_id"]): (str(r["node_id"]), r["assignment_id"])
+        for r in conn.execute(
+            "SELECT DISTINCT ON (instrument_id) instrument_id, node_id, assignment_id"
+            " FROM core.instrument_tag"
+            " WHERE taxonomy_id=%s AND taxonomy_version=%s AND (effective_to IS NULL OR effective_to > now())"
+            " ORDER BY instrument_id, effective_from DESC, available_at DESC",
+            (tax_id, tax_ver),
+        ).fetchall()
+    }
+
+    seen = inserted = updated = 0
+    new_nodes: set[str] = set()
+    to_insert: list[tuple] = []
+    to_close: list[tuple] = []
+    to_touch: list[tuple] = []
+
+    for row in df.iter_rows(named=True):
+        iid = str(row.get("instrument_id") or "")
+        nid = str(row.get("node_id") or "").strip()
+        if not iid or not nid or iid not in known_insts:
+            continue
+        seen += 1
+        eff_from = row.get("effective_from") or now
+        avail = row.get("available_at") or now
+        if nid not in known_nodes:
+            new_nodes.add(nid)
+        cur = active_tags.get(iid)
+        if cur is not None and cur[0] == nid:
+            to_touch.append((avail, ev_ref, cur[1]))
+            continue
+        if cur is not None and cur[0] != nid:
+            to_close.append((now, cur[1]))
+            updated += 1
+        aid = uuid.uuid5(_TAG_NS, f"{iid}|{tax_id}|{tax_ver}|{nid}|{str(man['content_hash'])[:12]}")
+        to_insert.append((aid, iid, tax_id, tax_ver, nid, eff_from, None, avail, "observed", ev_ref, None))
+        inserted += 1
+
+    with conn.transaction():
+        for nid in sorted(new_nodes):
+            conn.execute(
+                "INSERT INTO core.taxonomy_node(taxonomy_id, taxonomy_version, node_id, parent_node_id, display_name, definition)"
+                " VALUES (%s,%s,%s,NULL,%s,%s) ON CONFLICT DO NOTHING",
+                (tax_id, tax_ver, nid, nid, f"native industry node {nid}"),
+            )
+        if to_close:
+            with conn.cursor() as cur:
+                cur.executemany("UPDATE core.instrument_tag SET effective_to=%s WHERE assignment_id=%s", to_close)
+        if to_insert:
+            with conn.cursor() as cur:
+                cur.executemany(
+                    "INSERT INTO core.instrument_tag("
+                    " assignment_id, instrument_id, taxonomy_id, taxonomy_version, node_id,"
+                    " effective_from, effective_to, available_at, assertion_kind, evidence_ref, weight)"
+                    " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (assignment_id) DO NOTHING",
+                    to_insert,
+                )
+        if to_touch:
+            with conn.cursor() as cur:
+                cur.executemany(
+                    "UPDATE core.instrument_tag SET available_at=GREATEST(available_at, %s), evidence_ref=%s WHERE assignment_id=%s",
+                    to_touch,
+                )
+    return {"seen": seen, "inserted": inserted, "updated": updated}
+
+
 def refresh(svc: DataService, lake: LakeStore, *, as_of: datetime | None = None) -> tuple[Summary, dict | None]:
-    """Register + state versions, then the cap snapshot (what a release build runs first under the native switch)."""
+    """Register + state versions, sync native sector tags, then publish the cap snapshot."""
     s = register_native(svc, lake, as_of=as_of)
+    tag_stats = sync_native_sector_tags(svc.conn, lake, svc.clock())
+    s.counts["sector_tags_seen"] = tag_stats["seen"]
+    s.counts["sector_tags_inserted"] = tag_stats["inserted"]
+    s.counts["sector_tags_updated"] = tag_stats["updated"]
     man = publish_native_caps(svc, lake, as_of=as_of)
     s.counts["cap_rows_total"] = 0 if man is None else int(man["row_count"])
     s.notes.append("cap snapshot: " + ("none (no close rows and no seed)" if man is None else f"{man['dataset_id']} v{man['manifest_version']}"))

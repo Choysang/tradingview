@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:pulse:contracts:backfill:live:v1",
-  "x-contract-version": "1.0.0",
+  "x-contract-version": "1.6.0",
   "description": "Legacy-feature backfill lane 'live' (docs/LEGACY_TRIAGE.md rows #5/#124 seal clock and seal span). Every figure is ESTIMATED from the 60-second sampled quote snapshots recorded by the old system and imported as a legacy source; first-seal times may be up to one sampling gap late and breaks inside one gap are not counted.",
   "$defs": {
     "SealSource": {
@@ -77,6 +77,504 @@
         "fact": {"oneOf": [{"$ref": "#/$defs/SealFact"}, {"type": "null"}]},
         "source": {"oneOf": [{"$ref": "#/$defs/SealSource"}, {"type": "null"}]},
         "notes": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "SessionClock": {
+      "type": "object", "additionalProperties": false,
+      "required": ["phase", "label", "is_trading", "is_live_quote_expected", "as_of_cst"],
+      "properties": {
+        "phase": {"type": "string"},
+        "label": {"type": "string"},
+        "is_trading": {"type": "boolean"},
+        "is_live_quote_expected": {"type": "boolean"},
+        "as_of_cst": {"type": "string"}
+      }
+    },
+    "MarketBreadth": {
+      "type": "object", "additionalProperties": false,
+      "required": ["quoted_count", "up_count", "down_count", "flat_count", "limit_up_count", "limit_down_count",
+                   "total_amount_yuan", "avg_pct_chg", "quote_session_date", "latest_quote_at", "manifest_version"],
+      "properties": {
+        "quoted_count": {"type": "integer", "minimum": 0},
+        "up_count": {"type": "integer", "minimum": 0},
+        "down_count": {"type": "integer", "minimum": 0},
+        "flat_count": {"type": "integer", "minimum": 0},
+        "limit_up_count": {"type": "integer", "minimum": 0},
+        "limit_down_count": {"type": "integer", "minimum": 0},
+        "total_amount_yuan": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "avg_pct_chg": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "quote_session_date": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Date"}, {"type": "null"}]},
+        "latest_quote_at": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Timestamp"}, {"type": "null"}]},
+        "manifest_version": {"type": ["integer", "null"]}
+      }
+    },
+    "ExtQuoteItem": {
+      "type": "object", "additionalProperties": false,
+      "required": ["symbol", "name", "asset", "price", "prev_close", "pct_chg", "quote_at"],
+      "properties": {
+        "symbol": {"type": "string"},
+        "name": {"type": "string"},
+        "asset": {"type": "string"},
+        "price": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "prev_close": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "pct_chg": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "quote_at": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Timestamp"}, {"type": "null"}]}
+      }
+    },
+    "SourceHealthSummary": {
+      "type": "object", "additionalProperties": false,
+      "required": ["total_sources", "healthy_count", "degraded_count", "silent_warning_count"],
+      "properties": {
+        "total_sources": {"type": "integer", "minimum": 0},
+        "healthy_count": {"type": "integer", "minimum": 0},
+        "degraded_count": {"type": "integer", "minimum": 0},
+        "silent_warning_count": {"type": "integer", "minimum": 0}
+      }
+    },
+    "LiveQuoteItem": {
+      "type": "object", "additionalProperties": false,
+      "required": ["instrument_id", "symbol", "display_name", "price", "prev_close", "pct_chg", "open", "high", "low",
+                   "amount_yuan", "turnover_pct", "volume_ratio", "limit_status", "quote_at", "freshness_state"],
+      "properties": {
+        "instrument_id": {"$ref": "urn:pulse:contracts:v3#/$defs/UUID"},
+        "symbol": {"type": "string"},
+        "display_name": {"type": "string"},
+        "price": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "prev_close": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "pct_chg": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "open": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "high": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "low": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "amount_yuan": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "turnover_pct": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "volume_ratio": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "limit_status": {"enum": ["limit_up", "near_limit_up", "limit_down", "normal", "unknown"]},
+        "quote_at": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Timestamp"}, {"type": "null"}]},
+        "freshness_state": {"enum": ["current", "stale", "unknown"]}
+      }
+    },
+    "LiveQuotesBatch": {
+      "type": "object", "additionalProperties": false,
+      "required": ["session_clock", "quote_session_date", "latest_quote_at", "manifest_version", "items"],
+      "properties": {
+        "session_clock": {"$ref": "#/$defs/SessionClock"},
+        "quote_session_date": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Date"}, {"type": "null"}]},
+        "latest_quote_at": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Timestamp"}, {"type": "null"}]},
+        "manifest_version": {"type": ["integer", "null"]},
+        "items": {"type": "array", "items": {"$ref": "#/$defs/LiveQuoteItem"}}
+      }
+    },
+    "LiveScreenerItem": {
+      "type": "object", "additionalProperties": false,
+      "required": ["rank", "instrument_id", "symbol", "display_name", "sector_node", "sector_role", "pool_state",
+                   "live_price", "prev_close", "pct_chg", "open_price", "high_price", "low_price", "limit_status",
+                   "amount_yuan", "float_cap", "turnover_pct", "volume_ratio", "quote_at",
+                   "ensemble_score", "voter_support_count", "total_active_voters",
+                   "entry_low", "entry_high", "stop_loss", "target_price", "entry_zone_status", "entry_distance_pct",
+                   "raptor_tilt_bps", "raptor_directive", "tags", "risk_flags", "catalyst_summary"],
+      "properties": {
+        "rank": {"type": "integer", "minimum": 1},
+        "instrument_id": {"$ref": "urn:pulse:contracts:v3#/$defs/UUID"},
+        "symbol": {"type": "string"},
+        "display_name": {"type": "string"},
+        "sector_node": {"type": ["string", "null"]},
+        "sector_name": {"type": ["string", "null"]},
+        "sector_role": {"type": "string"},
+        "pool_state": {"type": ["string", "null"]},
+        "live_price": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "prev_close": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "pct_chg": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "open_price": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "high_price": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "low_price": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "limit_status": {"enum": ["limit_up", "near_limit_up", "limit_down", "normal", "unknown"]},
+        "amount_yuan": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "float_cap": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "turnover_pct": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "volume_ratio": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "quote_at": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Timestamp"}, {"type": "null"}]},
+        "ensemble_score": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "voter_support_count": {"type": "integer", "minimum": 0},
+        "total_active_voters": {"type": "integer", "minimum": 0},
+        "entry_low": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "entry_high": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "stop_loss": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "target_price": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "entry_zone_status": {"enum": ["in_zone", "near_zone", "below_zone", "above_zone", "below_stop", "above_target", "none"]},
+        "entry_distance_pct": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "raptor_tilt_bps": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "raptor_directive": {"type": ["string", "null"]},
+        "tags": {"type": "array", "items": {"type": "string"}},
+        "risk_flags": {"type": "array", "items": {"type": "string"}},
+        "catalyst_summary": {"type": "string"}
+      }
+    },
+    "LiveTapeEventItem": {
+      "type": "object", "additionalProperties": false,
+      "required": ["event_id", "recorded_at", "kind", "symbol", "summary"],
+      "properties": {
+        "event_id": {"type": "string"},
+        "recorded_at": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Timestamp"}, {"type": "null"}]},
+        "kind": {"type": "string"},
+        "symbol": {"type": "string"},
+        "summary": {"type": "string"}
+      }
+    },
+    "EtfHardwareLeader": {
+      "type": "object", "additionalProperties": false,
+      "required": ["instrument_id", "symbol", "display_name", "price", "pct_chg"],
+      "properties": {
+        "instrument_id": {"$ref": "urn:pulse:contracts:v3#/$defs/UUID"},
+        "symbol": {"type": "string"},
+        "display_name": {"type": "string"},
+        "price": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "pct_chg": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]}
+      }
+    },
+    "EtfHardwareItem": {
+      "type": "object", "additionalProperties": false,
+      "required": ["symbol", "name", "price", "pct_chg", "amount_yuan"],
+      "properties": {
+        "symbol": {"type": "string"},
+        "name": {"type": "string"},
+        "price": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "pct_chg": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "amount_yuan": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]}
+      }
+    },
+    "EtfHardwarePulse": {
+      "type": "object", "additionalProperties": false,
+      "required": ["session_date", "signal_code", "signal_label", "is_surge", "etf_count", "total_amount_yuan",
+                   "baseline_median_yuan", "baseline_days", "volume_ratio", "etf_avg_pct", "hs300_ret20_pct",
+                   "tech_hw_count", "tech_hw_up_ratio_pct", "tech_hw_avg_pct", "tech_hw_excess_pct",
+                   "tech_hw_leaders", "etf_items", "action_hint", "empirical_note"],
+      "properties": {
+        "session_date": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Date"}, {"type": "null"}]},
+        "signal_code": {"enum": ["panic_support_surge", "low_base_breakout", "high_level_chase_risk", "elevated_surge_mixed", "elevated_watch", "normal", "awaiting_baseline"]},
+        "signal_label": {"type": "string"},
+        "is_surge": {"type": "boolean"},
+        "etf_count": {"type": "integer", "minimum": 0},
+        "total_amount_yuan": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "baseline_median_yuan": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "baseline_days": {"type": "integer", "minimum": 0},
+        "volume_ratio": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "etf_avg_pct": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "hs300_ret20_pct": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "tech_hw_count": {"type": "integer", "minimum": 0},
+        "tech_hw_up_ratio_pct": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "tech_hw_avg_pct": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "tech_hw_excess_pct": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Decimal"}, {"type": "null"}]},
+        "tech_hw_leaders": {"type": "array", "items": {"$ref": "#/$defs/EtfHardwareLeader"}},
+        "etf_items": {"type": "array", "items": {"$ref": "#/$defs/EtfHardwareItem"}},
+        "action_hint": {"type": "string"},
+        "empirical_note": {"type": "string"}
+      }
+    },
+    "LiveScreenerResponse": {
+      "type": "object", "additionalProperties": false,
+      "required": ["generated_at", "release_id", "decision_as_of", "track", "preset", "session_clock", "market_regime",
+                   "etf_hardware_pulse", "breadth", "source_health_summary", "ext_quotes", "available_sectors",
+                   "total_matched", "items", "latest_flashes", "active_adjustments", "recent_tape_events"],
+      "properties": {
+        "generated_at": {"$ref": "urn:pulse:contracts:v3#/$defs/Timestamp"},
+        "release_id": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/UUID"}, {"type": "null"}]},
+        "decision_as_of": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Timestamp"}, {"type": "null"}]},
+        "track": {"enum": ["composite", "short", "swing", "long", "all_market"]},
+        "preset": {"enum": ["all", "in_entry_zone", "limit_up_strong", "volume_surge", "raptor_catalyst", "watch_pool", "tech_hardware", "watchlist"]},
+        "session_clock": {"$ref": "#/$defs/SessionClock"},
+        "market_regime": {"type": ["object", "null"]},
+        "etf_hardware_pulse": {"oneOf": [{"$ref": "#/$defs/EtfHardwarePulse"}, {"type": "null"}]},
+        "all_a_market": {"type": ["object", "null"]},
+        "breadth": {"$ref": "#/$defs/MarketBreadth"},
+        "source_health_summary": {"$ref": "#/$defs/SourceHealthSummary"},
+        "ext_quotes": {"type": "array", "items": {"$ref": "#/$defs/ExtQuoteItem"}},
+        "available_sectors": {"type": "array", "items": {"type": "string"}},
+        "total_matched": {"type": "integer", "minimum": 0},
+        "items": {"type": "array", "items": {"$ref": "#/$defs/LiveScreenerItem"}},
+        "latest_flashes": {"type": "array", "items": {"type": "object"}},
+        "active_adjustments": {"type": "array", "items": {"type": "object"}},
+        "recent_tape_events": {"type": "array", "items": {"$ref": "#/$defs/LiveTapeEventItem"}}
+      }
+    },
+    "AutonomyCheckItem": {
+      "type": "object", "additionalProperties": false,
+      "required": ["check_id", "label", "status", "detail"],
+      "properties": {
+        "check_id": {"type": "string"},
+        "label": {"type": "string"},
+        "status": {"enum": ["ok", "warn", "fail"]},
+        "detail": {"type": "string"}
+      }
+    },
+    "AutonomyStageItem": {
+      "type": "object", "additionalProperties": false,
+      "required": ["stage_id", "title", "schedule", "status", "metric", "last_run_at"],
+      "properties": {
+        "stage_id": {"type": "string"},
+        "title": {"type": "string"},
+        "schedule": {"type": "string"},
+        "status": {"enum": ["ok", "warn", "fail"]},
+        "metric": {"type": "string"},
+        "last_run_at": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Timestamp"}, {"type": "null"}]}
+      }
+    },
+    "AutonomyPatrolRecord": {
+      "type": "object", "additionalProperties": false,
+      "required": ["patrol_id", "checked_at", "overall_status", "market_regime_code", "ok_count", "warn_count", "fail_count", "actions_taken"],
+      "properties": {
+        "patrol_id": {"type": "string"},
+        "checked_at": {"$ref": "urn:pulse:contracts:v3#/$defs/Timestamp"},
+        "overall_status": {"enum": ["healthy", "attention", "degraded"]},
+        "market_regime_code": {"type": "string"},
+        "ok_count": {"type": "integer", "minimum": 0},
+        "warn_count": {"type": "integer", "minimum": 0},
+        "fail_count": {"type": "integer", "minimum": 0},
+        "actions_taken": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "AutonomyOverviewResponse": {
+      "type": "object", "additionalProperties": false,
+      "required": ["generated_at", "overall_status", "session_clock", "market_regime", "etf_hardware_pulse",
+                   "closed_loop_stages", "checks", "recommendations", "evolution_summary", "source_health",
+                   "scheduled_tasks", "latest_actions_taken", "patrol_history"],
+      "properties": {
+        "generated_at": {"$ref": "urn:pulse:contracts:v3#/$defs/Timestamp"},
+        "overall_status": {"enum": ["healthy", "attention", "degraded"]},
+        "session_clock": {"$ref": "#/$defs/SessionClock"},
+        "market_regime": {"type": "object"},
+        "etf_hardware_pulse": {"oneOf": [{"$ref": "#/$defs/EtfHardwarePulse"}, {"type": "null"}]},
+        "daily_attribution": {"type": ["object", "null"]},
+        "closed_loop_stages": {"type": "array", "items": {"$ref": "#/$defs/AutonomyStageItem"}},
+        "checks": {"type": "array", "items": {"$ref": "#/$defs/AutonomyCheckItem"}},
+        "recommendations": {"type": "array", "items": {"type": "string"}},
+        "evolution_summary": {"type": "object"},
+        "source_health": {"type": "object"},
+        "scheduled_tasks": {"type": "array", "items": {"type": "object"}},
+        "latest_actions_taken": {"type": "array", "items": {"type": "string"}},
+        "patrol_history": {"type": "array", "items": {"$ref": "#/$defs/AutonomyPatrolRecord"}}
+      }
+    },
+    "AlertSyncSmartResponse": {
+      "type": "object", "additionalProperties": false,
+      "required": ["rules_initialized", "smart_alerts_raised", "smart_details", "news_intents_raised"],
+      "properties": {
+        "rules_initialized": {"type": "integer", "minimum": 0},
+        "smart_alerts_raised": {"type": "integer", "minimum": 0},
+        "smart_details": {"type": "array", "items": {"type": "string"}},
+        "news_intents_raised": {"type": "integer", "minimum": 0}
+      }
+    },
+    "AlertResolveResponse": {
+      "type": "object", "additionalProperties": false,
+      "required": ["resolved_count", "alert_ids"],
+      "properties": {
+        "resolved_count": {"type": "integer", "minimum": 0},
+        "alert_ids": {"type": "array", "items": {"$ref": "urn:pulse:contracts:v3#/$defs/UUID"}}
+      }
+    },
+    "FullAMarketPulseResponse": {
+      "type": "object", "additionalProperties": true,
+      "required": ["ready", "session_clock", "indices", "breadth", "boards", "histogram",
+                   "top_turnover", "top_gainers", "futures_basis", "recommend_scope_note"],
+      "properties": {
+        "ready": {"type": "boolean"},
+        "session_clock": {"$ref": "#/$defs/SessionClock"},
+        "indices": {"type": "array", "items": {"type": "object"}},
+        "breadth": {"type": ["object", "null"]},
+        "boards": {"type": "array", "items": {"type": "object"}},
+        "histogram": {"type": "array", "items": {"type": "object"}},
+        "top_turnover": {"type": "array", "items": {"type": "object"}},
+        "top_gainers": {"type": "array", "items": {"type": "object"}},
+        "futures_basis": {"type": ["object", "null"]},
+        "recommend_scope_note": {"type": "string"}
+      }
+    },
+    "QuantContagionRadarResponse": {
+      "type": "object", "additionalProperties": true,
+      "required": ["pairs", "high_risk_count", "opportunity_count", "summary_cn", "stock_flags"],
+      "properties": {
+        "pairs": {"type": "array", "items": {"type": "object"}},
+        "high_risk_count": {"type": ["integer", "null"]},
+        "elevated_count": {"type": ["integer", "null"]},
+        "opportunity_count": {"type": ["integer", "null"]},
+        "summary_cn": {"type": "string"},
+        "stock_flags": {"type": "object"},
+        "as_of_date": {"type": ["string", "null"]},
+        "generated_at": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Timestamp"}, {"type": "null"}]},
+        "stocks_scanned": {"type": ["integer", "null"]},
+        "error": {"type": "boolean"},
+        "error_type": {"type": ["string", "null"]}
+      }
+    },
+    "StockDeepDiveResponse": {
+      "type": "object", "additionalProperties": false,
+      "required": ["generated_at", "instrument_id", "symbol", "display_name", "board_code",
+                   "market_regime_label", "in_active_universe", "consensus_summary",
+                   "strategy_ratings", "order_card", "orderbook_5", "valuation", "technical",
+                   "capital_flow", "news_catalyst", "sentiment_crowd", "quant_contagion",
+                   "hot_money_seats", "llm_review"],
+      "properties": {
+        "generated_at": {"$ref": "urn:pulse:contracts:v3#/$defs/Timestamp"},
+        "instrument_id": {"$ref": "urn:pulse:contracts:v3#/$defs/UUID"},
+        "symbol": {"type": "string"},
+        "display_name": {"type": "string"},
+        "board_code": {"type": ["string", "null"]},
+        "market_regime_label": {"type": "string"},
+        "in_active_universe": {"type": "boolean"},
+        "consensus_summary": {"type": "object"},
+        "strategy_ratings": {"type": "array", "items": {"type": "object"}},
+        "order_card": {"type": "object"},
+        "orderbook_5": {"type": ["object", "null"]},
+        "valuation": {"type": "object"},
+        "technical": {"type": "object"},
+        "capital_flow": {"type": "object"},
+        "news_catalyst": {"type": "object"},
+        "sentiment_crowd": {"type": "object"},
+        "quant_contagion": {"type": ["object", "null"]},
+        "hot_money_seats": {"type": ["object", "null"]},
+        "llm_review": {"type": ["object", "null"]}
+      }
+    },
+    "EvolutionDiagnosisResponse": {
+      "type": "object", "additionalProperties": true,
+      "required": ["ok", "ready", "horizons", "auto_optimization_log"],
+      "properties": {
+        "ok": {"type": "boolean"},
+        "ready": {"type": "boolean"},
+        "message": {"type": ["string", "null"]},
+        "schema_version": {"type": ["string", "null"]},
+        "generated_at_utc": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Timestamp"}, {"type": "null"}]},
+        "generated_at_cst": {"type": ["string", "null"]},
+        "market_regime_code": {"type": ["string", "null"]},
+        "market_regime_label": {"type": ["string", "null"]},
+        "methodology_cn": {"type": ["string", "null"]},
+        "horizon_voter_weights": {"type": ["object", "null"]},
+        "auto_optimization_log": {"type": "array"},
+        "horizons": {"type": "object"}
+      }
+    },
+    "LlmScreenerResponse": {
+      "type": "object", "additionalProperties": true,
+      "required": ["ok", "calls_used_today", "daily_cap"],
+      "properties": {
+        "ok": {"type": "boolean"},
+        "ready": {"type": "boolean"},
+        "status": {"type": ["string", "null"]},
+        "detail": {"type": ["string", "null"]},
+        "message": {"type": ["string", "null"]},
+        "model": {"type": ["string", "null"]},
+        "calls_used_today": {"type": "integer", "minimum": 0},
+        "daily_cap": {"type": "integer", "minimum": 0},
+        "evaluations": {"type": "array", "items": {"type": "object"}},
+        "latest": {"type": ["object", "null"]}
+      }
+    },
+    "RefreshLiveQuotesResponse": {
+      "type": "object", "additionalProperties": false,
+      "required": ["refreshed", "cached", "indices_count", "quotes_count", "refreshed_at_utc", "full_a_refresh_started"],
+      "properties": {
+        "refreshed": {"type": "boolean"},
+        "cached": {"type": "boolean"},
+        "cooldown_remaining_s": {"type": ["number", "null"]},
+        "indices_count": {"type": "integer", "minimum": 0},
+        "quotes_count": {"type": "integer", "minimum": 0},
+        "refreshed_at_utc": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Timestamp"}, {"type": "null"}]},
+        "full_a_refresh_started": {"type": "boolean"}
+      }
+    },
+    "PatrolHealResponse": {
+      "type": "object", "additionalProperties": false,
+      "required": ["ok", "patrol_id", "persisted", "checked_at", "overall_status", "market_regime",
+                   "checks", "actions_taken", "recommendations", "evolution_summary"],
+      "properties": {
+        "ok": {"type": "boolean"},
+        "patrol_id": {"$ref": "urn:pulse:contracts:v3#/$defs/UUID"},
+        "persisted": {"type": "boolean"},
+        "checked_at": {"$ref": "urn:pulse:contracts:v3#/$defs/Timestamp"},
+        "overall_status": {"enum": ["healthy", "attention", "degraded"]},
+        "market_regime": {"type": "object"},
+        "checks": {"type": "array", "items": {"$ref": "#/$defs/AutonomyCheckItem"}},
+        "actions_taken": {"type": "array", "items": {"type": "string"}},
+        "recommendations": {"type": "array", "items": {"type": "string"}},
+        "evolution_summary": {"type": "object"}
+      }
+    },
+    "SiteUserPublic": {
+      "type": "object", "additionalProperties": false,
+      "required": ["username", "display_name", "role", "role_label_cn", "is_admin", "enabled",
+                   "created_at", "updated_at", "last_login_at"],
+      "properties": {
+        "username": {"type": "string"},
+        "display_name": {"type": "string"},
+        "role": {"enum": ["admin", "member"]},
+        "role_label_cn": {"type": "string"},
+        "is_admin": {"type": "boolean"},
+        "enabled": {"type": "boolean"},
+        "created_at": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Timestamp"}, {"type": "null"}]},
+        "updated_at": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Timestamp"}, {"type": "null"}]},
+        "last_login_at": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Timestamp"}, {"type": "null"}]}
+      }
+    },
+    "SiteAuthMeResponse": {
+      "type": "object", "additionalProperties": false,
+      "required": ["username", "display_name", "role", "role_label_cn", "is_admin", "enabled",
+                   "created_at", "updated_at", "last_login_at", "permissions_cn"],
+      "properties": {
+        "username": {"type": "string"},
+        "display_name": {"type": "string"},
+        "role": {"enum": ["admin", "member"]},
+        "role_label_cn": {"type": "string"},
+        "is_admin": {"type": "boolean"},
+        "enabled": {"type": "boolean"},
+        "created_at": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Timestamp"}, {"type": "null"}]},
+        "updated_at": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Timestamp"}, {"type": "null"}]},
+        "last_login_at": {"oneOf": [{"$ref": "urn:pulse:contracts:v3#/$defs/Timestamp"}, {"type": "null"}]},
+        "permissions_cn": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "SiteChangePasswordResponse": {
+      "type": "object", "additionalProperties": false,
+      "required": ["ok", "user", "message"],
+      "properties": {
+        "ok": {"type": "boolean"},
+        "user": {"$ref": "#/$defs/SiteUserPublic"},
+        "message": {"type": "string"}
+      }
+    },
+    "SiteAdminUserListResponse": {
+      "type": "object", "additionalProperties": false,
+      "required": ["users", "min_password_len"],
+      "properties": {
+        "users": {"type": "array", "items": {"$ref": "#/$defs/SiteUserPublic"}},
+        "min_password_len": {"type": "integer", "minimum": 1}
+      }
+    },
+    "SiteAdminUserPasswordResponse": {
+      "type": "object", "additionalProperties": false,
+      "required": ["ok", "user", "generated_password", "message"],
+      "properties": {
+        "ok": {"type": "boolean"},
+        "user": {"$ref": "#/$defs/SiteUserPublic"},
+        "generated_password": {"type": ["string", "null"]},
+        "message": {"type": "string"}
+      }
+    },
+    "SiteAdminUserStatusResponse": {
+      "type": "object", "additionalProperties": false,
+      "required": ["ok", "user", "message"],
+      "properties": {
+        "ok": {"type": "boolean"},
+        "user": {"$ref": "#/$defs/SiteUserPublic"},
+        "message": {"type": "string"}
+      }
+    },
+    "SiteAdminDeleteUserResponse": {
+      "type": "object", "additionalProperties": false,
+      "required": ["ok", "deleted", "message"],
+      "properties": {
+        "ok": {"type": "boolean"},
+        "deleted": {"$ref": "#/$defs/SiteUserPublic"},
+        "message": {"type": "string"}
       }
     }
   }

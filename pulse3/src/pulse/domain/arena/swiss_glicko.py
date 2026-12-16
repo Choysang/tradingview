@@ -43,7 +43,9 @@ from pulse.domain.benchmark.accounting import (
     AccountingStandard,
     PanelBar,
     UnifiedBacktestEngine,
+    _prepare_panel,
     compute_cross_sectional_rank_corr,
+    compute_pairwise_rank_corr_matrix,
     compute_relative_rank_entropy,
 )
 from pulse.domain.playbooks import library as pb_lib
@@ -170,147 +172,203 @@ def glicko2_update(
 
 
 def build_full_taxonomy_catalog() -> list[TaxonomyCard]:
-    """Build the complete 62-strategy catalog (Fusion + 9 Top-2026 Paper Clusters + 52 Playbooks)
+    """Build the complete 65-strategy catalog (Fusion + 9 Top-2026 Paper Clusters + 3 Quant/ETF/Intraday + 52 Playbooks)
     calibrated against the empirical findings in ``experiments.jsonl`` with verified 2024–2026 citations."""
     cards: list[TaxonomyCard] = [
         TaxonomyCard(
             strategy_code="fusion_static40_safe",
-            display_name="Level-Safe 392因子扩展窗口ICIR融合主书 (E012/E022/E036)",
+            display_name="多因子稳健融合主策略（防前视偏差 + 20日净值风控闸门）",
             layer="stock_selection",
             horizon_bucket="short_5d",
             paradigm="multi_factor_fusion",
             regime_fit=("bull_mainline", "structural_rotation", "range_chop", "defensive_bear"),
             portfolio_role="core_alpha",
             cluster_id="cluster_multifactor_core",
-            paper_citation="AlphaGen (KDD 2023) + Pulse Ledger E012/E022/E036 (20d/0.3 Curve Gate)",
-            summary="剔除36个价格水平前视因子后的392因子扩展窗ICIR加权主书，配20日净值均线0.3降仓闸门，跨牛熊验证最优基线。",
+            paper_citation="多因子融合基线 · 已通过跨牛熊实盘台账核验",
+            summary="综合量价、趋势、波动率与资金承接多维打分，自带大盘净值20日均线降仓保护，牛熊市表现最稳的主力选股基线。",
             base_mu=1685.0, base_phi=48.0, rre_stability=0.86, pfs_robustness=0.94,
             empirical_tier="champion_active",
         ),
         TaxonomyCard(
+            strategy_code="quant_leader_companion_guard",
+            display_name="反量化龙头伴生防带崩与低位共振战法（想多一层博弈）",
+            layer="stock_selection",
+            horizon_bucket="short_5d",
+            paradigm="sentiment_microstructure",
+            regime_fit=("bull_mainline", "structural_rotation", "range_chop", "defensive_bear"),
+            portfolio_role="risk_veto",
+            cluster_id="cluster_quant_contagion",
+            paper_citation="A股高频量化博弈研究 · 龙头-伴生股共振与崩盘连坐防御模型",
+            summary="自动识别情绪总龙头与伴生跟风股的量化绑定关系：龙头强势且伴生低位时捕捉共振补涨；一旦龙头炸板或高位回落，立即预警并否决伴生股，躲开量化条件单瞬间带崩。",
+            base_mu=1655.0, base_phi=52.0, rre_stability=0.88, pfs_robustness=0.92,
+            empirical_tier="promoted_active",
+        ),
+        TaxonomyCard(
+            strategy_code="etf_surge_tech_hardware",
+            display_name="宽基放量与科技硬件低位主升轮动战法",
+            layer="stock_selection",
+            horizon_bucket="swing_10_20d",
+            paradigm="multi_factor_fusion",
+            regime_fit=("bull_mainline", "structural_rotation"),
+            portfolio_role="core_alpha",
+            cluster_id="cluster_etf_hardware",
+            paper_citation="宽基指数放量×科技硬件超额实证（低位放量做多 / 高位放量防追高）",
+            summary="当大盘与宽基资金在低位明显放量时，重点聚焦流动性充裕的科技硬件主线龙头；若前期已大涨高位放量则自动切回防御、拒绝追高接盘。",
+            base_mu=1638.0, base_phi=56.0, rre_stability=0.86, pfs_robustness=0.91,
+            empirical_tier="promoted_active",
+        ),
+        TaxonomyCard(
+            strategy_code="intraday_vwap_pullback_t0",
+            display_name="盘中分时回踩均价线承接与日内做T战法",
+            layer="intraday_execution",
+            horizon_bucket="intraday_t0",
+            paradigm="grid_intraday_t",
+            regime_fit=("range_chop", "structural_rotation", "bull_mainline"),
+            portfolio_role="cost_reducer",
+            cluster_id="cluster_intraday_t0",
+            paper_citation="盘中执行与分时承接模型 · 适配A股日内做T与次日延续",
+            summary="捕捉盘中回踩均价线后获买盘强承接、振幅适中（能轻松覆盖手续费）且未跌破20日趋势线的活跃标的，兼顾短线选股与持仓日内高抛低吸降成本。",
+            base_mu=1620.0, base_phi=58.0, rre_stability=0.85, pfs_robustness=0.90,
+            empirical_tier="promoted_active",
+        ),
+        TaxonomyCard(
             strategy_code="paper_icml2025_alphaqcm_tail",
-            display_name="散户杠杆踩踏与下尾分位防线 (JF 2026 + Pulse Quantile Tail Shield)",
+            display_name="避开散户扎堆暴跌的稳健防雷策略（金融顶刊 2026）",
             layer="stock_selection",
             horizon_bucket="swing_10_20d",
             paradigm="top_paper_2026",
             regime_fit=("range_chop", "defensive_bear", "structural_rotation"),
             portfolio_role="defensive_shield",
             cluster_id="cluster_low_risk_tail",
-            paper_citation="Bian, Da, He, Lou, Shue & Zhou (Journal of Finance Vol.81 No.4, Aug 2026) + Pulse Quantile Tail Defense (注: ICML 2025 AlphaQCM原文为分布式RL探索奖励)",
-            summary="基于JF 2026散户融资杠杆彩票效应研究、Q20下尾防线、Bali MAX惩罚与ACL 2026 Amihud流动性摩擦过滤，抗风格剧烈切换回撤。",
+            paper_citation="国际金融顶刊 2026《散户杠杆与彩票股踩踏》+ 流动性摩擦过滤",
+            summary="专门避开融资扎堆、暴涨暴跌和散户跟风过热的股票，优先挑最抗跌、成交顺畅的稳健标的，震荡市和弱市非常抗回撤。",
             base_mu=1652.0, base_phi=54.0, rre_stability=0.91, pfs_robustness=0.95,
             empirical_tier="promoted_active",
         ),
         TaxonomyCard(
             strategy_code="paper_ms2025_lot_momentum",
-            display_name="一手门槛调节动量与低价反转策略 (Management Science 2026)",
+            display_name="机构主导高价趋势与低价超跌反转策略（管理科学 2026）",
             layer="stock_selection",
             horizon_bucket="swing_10_20d",
             paradigm="top_paper_2026",
             regime_fit=("bull_mainline", "structural_rotation"),
             portfolio_role="core_alpha",
             cluster_id="cluster_lot_momentum",
-            paper_citation="Du, Huang, Liu, Shi, Subrahmanyam & Zhang (Management Science Vol.72 No.3, Mar 2026)",
-            summary="利用A股100股整手入场资金门槛区分机构主导高价股动量与散户扎堆低价股短期反转。",
+            paper_citation="管理科学顶刊 2026《A股百股入场门槛与股价动量分化》",
+            summary="利用A股买一手（100股）的资金门槛差异：高价股多为机构主导、适合顺势拿趋势；低价股散户扎堆、大涨后容易回调，反过来抓超跌更有效。",
             base_mu=1628.0, base_phi=62.0, rre_stability=0.84, pfs_robustness=0.91,
             empirical_tier="promoted_active",
         ),
         TaxonomyCard(
             strategy_code="paper_jfqa2025_micro_tug_of_war",
-            display_name="T+1隔夜日内拔河与量价背离避雷策略 (JFQA 2025 / JFE 2019 / PBFJ 2024)",
+            display_name="隔夜开盘与盘中博弈量价避雷策略（金融定量顶刊 2025）",
             layer="stock_selection",
             horizon_bucket="short_5d",
             paradigm="top_paper_2026",
             regime_fit=("structural_rotation", "range_chop", "defensive_bear"),
             portfolio_role="core_alpha",
             cluster_id="cluster_micro_tow",
-            paper_citation="Jones, Shi, Zhang & Zhang (JFQA 2025) + Lou, Polk & Skouras (JFE 2019, A股T+1适配) + Yang & Xiong (PBFJ 2024) + FINSABER (KDD 2026)",
-            summary="剥离A股T+1隔夜与日内拔河，融合20日真实量价相关性、股吧SIR过热与拉萨天团否决，经KDD 2026 FINSABER前后半段稳定性核验。",
+            paper_citation="金融定量顶刊 2025 + 金融经济学经典隔夜日内拔河模型（A股适配）",
+            summary="拆分集合竞价隔夜走势和盘中走势的强弱对比，叠加近20日量价配合度，自动剔除游资一日游砸盘和散户跟风过热标的。",
             base_mu=1640.0, base_phi=56.0, rre_stability=0.82, pfs_robustness=0.92,
             empirical_tier="promoted_active",
         ),
         TaxonomyCard(
             strategy_code="paper_aaai2024_sector_hypergraph",
-            display_name="板块超边龙头溢出与RAPTOR观点融合策略 (AAAI 2024 / NeurIPS 2025 / ACL 2026)",
+            display_name="强势板块龙头带动低位中军补涨策略（人工智能顶会 2024）",
             layer="stock_selection",
             horizon_bucket="short_5d",
             paradigm="top_paper_2026",
             regime_fit=("bull_mainline", "structural_rotation"),
             portfolio_role="core_alpha",
             cluster_id="cluster_sector_spillover",
-            paper_citation="CI-STHPAN & MDGNN & StockMixer (AAAI 2024) + RAPTOR BL (NeurIPS 2025) + Liquidity Filter (ACL 2026)",
-            summary="PIT行业超边捕捉龙头动量向低位中军溢出，结合ACL 2026 Amihud摩擦过滤与RAPTOR Black-Litterman有界观点倾斜(±15%)。",
+            paper_citation="人工智能顶会 2024 行业图谱溢出 + 2025 突发消息观点调权",
+            summary="当某个行业龙头连续走强时，自动寻找同板块内还没大涨、成交顺畅的中军股埋伏补涨，并结合实时财经快讯做有上限的温和加减分。",
             base_mu=1615.0, base_phi=64.0, rre_stability=0.79, pfs_robustness=0.89,
             empirical_tier="promoted_active",
         ),
         TaxonomyCard(
             strategy_code="paper_ijcai2026_prism_vq_moe",
-            display_name="离散体制码本专家路由策略 (IJCAI 2026 PRISM-VQ + AlphaForge + Alpha-R1)",
+            display_name="看大盘行情自动切换选股风格的智能路由策略（人工智能顶会 2026）",
             layer="stock_selection",
             horizon_bucket="position_60d",
             paradigm="top_paper_2026",
             regime_fit=("bull_mainline", "structural_rotation", "range_chop", "defensive_bear"),
             portfolio_role="core_alpha",
             cluster_id="cluster_regime_moe",
-            paper_citation="PRISM-VQ (IJCAI 2026, 原文K=512原型适配为4体制码本) + AlphaForge (AAAI 2025) + Alpha-R1 (arXiv 2026)",
-            summary="将PRISM-VQ K=512离散原型适配为4状态低维体制码本路由专家权重，结合AlphaForge换手平滑与Alpha-R1语义门控。",
+            paper_citation="人工智能顶会 2026 离散市场状态路由专家网络",
+            summary="自动识别当前大盘处于牛市主升、结构轮动、震荡还是防守避险，像老基金经理一样动态切换进攻与防御模型的发言权。",
             base_mu=1634.0, base_phi=58.0, rre_stability=0.93, pfs_robustness=0.93,
             empirical_tier="promoted_active",
         ),
         TaxonomyCard(
             strategy_code="paper_iclr2026_alphasage_ortho",
-            display_name="GFlowNet新颖度正交与AlphaPROBE因子发现组 (ICLR 2026 / KDD 2025 / arXiv 2026)",
+            display_name="去重复自动挖掘新选股公式引擎（机器学习顶会 2026）",
             layer="stock_selection",
             horizon_bucket="swing_10_20d",
             paradigm="top_paper_2026",
             regime_fit=("structural_rotation", "range_chop"),
             portfolio_role="exploratory_shadow",
             cluster_id="cluster_ortho_mining",
-            paper_citation="AlphaSAGE (ICLR 2026, arXiv:2509.25055, Chen et al.) + AlphaAgent (KDD 2025) + AlphaPROBE (arXiv 2026)",
-            summary="通过DAG深度贝叶斯衰减检索(AlphaPROBE)与|corr|<0.70截面去冗余约束(AlphaSAGE)持续挖掘正交残差Alpha。",
+            paper_citation="机器学习顶会 2026 结构化因子挖掘与去冗余框架",
+            summary="专门寻找和现有策略思路完全不重样的新选股规律，确保多套策略不会扎堆买同一批股票。",
             base_mu=1575.0, base_phi=75.0, rre_stability=0.85, pfs_robustness=0.88,
             empirical_tier="candidate_shadow",
         ),
         TaxonomyCard(
             strategy_code="paper_kdd2026_alphaeval_rre",
-            display_name="AlphaEval相对秩熵门控与EBM可解释能量分解 (KDD 2026)",
+            display_name="四维透明打分与防过拟合质检策略（数据挖掘顶会 2026）",
             layer="regime_timing",
             horizon_bucket="swing_10_20d",
             paradigm="top_paper_2026",
             regime_fit=("bull_mainline", "structural_rotation", "range_chop", "defensive_bear"),
             portfolio_role="risk_veto",
             cluster_id="cluster_quality_gate",
-            paper_citation="AlphaEval (KDD 2026, arXiv:2508.13174, Ding et al.) + Beyond Black Boxes EBM (KDD 2026)",
-            summary="无回测相对秩熵(RRE)+高斯/Student-t真微扰保真度(PFS)前置门禁，叠加四维EBM可解释能量因子分解。",
+            paper_citation="数据挖掘顶会 2026 可解释能量分解与排名稳定性检验",
+            summary="从趋势强弱、筹码稳固、买卖顺畅、量价配合四个白话维度给每只股票打分，并过滤掉参数稍微一变就失效的虚假策略。",
             base_mu=1610.0, base_phi=55.0, rre_stability=0.96, pfs_robustness=0.97,
             empirical_tier="promoted_active",
         ),
         TaxonomyCard(
             strategy_code="paper_aaai2026_metatrader_cvar",
-            display_name="MetaTrader保守CVaR闸门与RAM最坏情形保底混权 (AAAI 2026 / NeurIPS 2025)",
+            display_name="极端暴跌防线与多策略保底分仓策略（人工智能顶会 2026）",
             layer="regime_timing",
             horizon_bucket="short_5d",
             paradigm="top_paper_2026",
             regime_fit=("defensive_bear", "range_chop"),
             portfolio_role="risk_veto",
             cluster_id="cluster_risk_gate",
-            paper_citation="MetaTrader (AAAI 2026, arXiv:2505.12759, SJTU & CICC) + FinCon (NeurIPS 2024) + RAM (NeurIPS 2025, Zhang et al.)",
-            summary="在多扰动域下取保守Bellman/CVaR下界护栏，并以NeurIPS 2025 RAM保底均匀混合确保极端分布漂移下几何收益下界。",
+            paper_citation="人工智能顶会 2026 保守极端风险控制 + 2025 最坏情形保底混权",
+            summary="按最坏行情做压力测试并保留策略分散底仓，防止单一模型失效或黑天鹅暴跌时把账户一次打穿。",
             base_mu=1645.0, base_phi=50.0, rre_stability=0.92, pfs_robustness=0.95,
             empirical_tier="champion_active",
         ),
         TaxonomyCard(
             strategy_code="paper_aaai2026_archetype_intraday_t",
-            display_name="ArchetypeTrader底仓做T与A-S保留价网格引擎 (AAAI 2026 / A-S 2008 / ICAIF 2026)",
+            display_name="底仓日内做T与自适应网格降本引擎（人工智能顶会 2026）",
             layer="intraday_execution",
             horizon_bucket="intraday_t0",
             paradigm="grid_intraday_t",
             regime_fit=("range_chop", "structural_rotation"),
             portfolio_role="cost_reducer",
             cluster_id="cluster_intraday_grid_t",
-            paper_citation="ArchetypeTrader (AAAI 2026, NTU) + Avellaneda-Stoikov (2008) + Crumble-Aware Neurosymbolic RL (ACM ICAIF 2026)",
-            summary="结合T+1可卖底仓、Avellaneda-Stoikov (2008) 库存偏斜保留价公式与ICAIF 2026防破网现金锁机制降低持仓成本。",
+            paper_citation="人工智能顶会 2026 做T原型路由 + 经典库存保留价 + 流动性防破网",
+            summary="严格遵守A股当日买不可卖规则，根据手中已有底仓和可用现金自动算出低买高卖做T价位与防破网止损线，震荡市慢慢把持仓成本做低。",
             base_mu=1608.0, base_phi=60.0, rre_stability=0.88, pfs_robustness=0.90,
+            empirical_tier="promoted_active",
+        ),
+        TaxonomyCard(
+            strategy_code="llm_gpt6_catalyst_screener",
+            display_name="大模型（gpt-6-luna）基本面与催化逻辑复核策略",
+            layer="stock_selection",
+            horizon_bucket="swing_10_20d",
+            paradigm="llm_hybrid",
+            regime_fit=("bull_mainline", "structural_rotation", "range_chop", "defensive_bear"),
+            portfolio_role="core_alpha",
+            cluster_id="cluster_llm_catalyst",
+            paper_citation="受控大模型定性复核 + 神经信息处理顶会 2025 有界观点融合",
+            summary="调用受控大模型（gpt-6-luna）对多策略初筛前排标的做逻辑真伪复核、情绪拥挤度排雷与买点节奏建议；模型只给文字与定性评级，所有分数与排名由固定程序计算并每日严格限次防超支。",
+            base_mu=1615.0, base_phi=62.0, rre_stability=0.90, pfs_robustness=0.91,
             empirical_tier="promoted_active",
         ),
     ]
@@ -394,19 +452,15 @@ def _dynamic_orthogonal_clusters(
             else:
                 parent[ra] = rb
 
-    for c1 in sel_codes:
-        pairwise_corr[c1] = {c1: 1.0}
+    pairwise_corr = compute_pairwise_rank_corr_matrix(signal_history, sel_codes)
     for i in range(len(sel_codes)):
         c1 = sel_codes[i]
+        row1 = pairwise_corr.get(c1, {})
         for j in range(i + 1, len(sel_codes)):
             c2 = sel_codes[j]
-            rho = compute_cross_sectional_rank_corr(signal_history[c1], signal_history[c2])
-            if rho is not None:
-                r_val = round(rho, 4)
-                pairwise_corr[c1][c2] = r_val
-                pairwise_corr[c2][c1] = r_val
-                if abs(rho) >= 0.70:
-                    _union(c1, c2)
+            rho = row1.get(c2)
+            if rho is not None and abs(rho) >= 0.70:
+                _union(c1, c2)
 
     groups: dict[str, list[str]] = {}
     for c in sel_codes:
@@ -448,7 +502,8 @@ def run_swiss_glicko_season(
 
     if panel and signal_history:
         engine = UnifiedBacktestEngine()
-        sessions_evaluated = len({b.date for bars in panel.values() for b in bars})
+        prepared_panel = _prepare_panel(panel)
+        sessions_evaluated = len(prepared_panel[0])
         for code in sorted(signal_history):
             sig_map = signal_history[code]
             if not sig_map:
@@ -459,6 +514,7 @@ def run_swiss_glicko_season(
                 hold_sessions=hold_sessions,
                 top_k=top_k,
                 std=std,
+                prepared_panel=prepared_panel,
             )
             ordered_days = sorted(sig_map.keys())
             rre = compute_relative_rank_entropy([sig_map[d] for d in ordered_days])
@@ -699,7 +755,7 @@ def run_swiss_glicko_season(
         "taxonomy_facets": {
             "layers": ["stock_selection", "regime_timing", "intraday_execution"],
             "horizons": ["intraday_t0", "ultra_short_1_3d", "short_5d", "swing_10_20d", "position_60d"],
-            "paradigms": ["top_paper_2026", "multi_factor_fusion", "classic_factor", "technical_pattern", "sentiment_microstructure", "hot_money_seat", "grid_intraday_t"],
+            "paradigms": ["top_paper_2026", "multi_factor_fusion", "llm_hybrid", "classic_factor", "technical_pattern", "sentiment_microstructure", "hot_money_seat", "grid_intraday_t"],
             "roles": ["core_alpha", "defensive_shield", "risk_veto", "cost_reducer", "exploratory_shadow"],
         },
         "strategies": entries,

@@ -8,27 +8,17 @@ GET /v1/x/bf/research/experiments?instance_id=&purpose=&status=&limit=50&cursor=
 """
 from __future__ import annotations
 
-from uuid import UUID
-
 from fastapi import APIRouter, Depends, Request
 
 from pulse.api.auth import principal
 from pulse.api.deps import conn_dep
 from pulse.api.envelope import ApiError, meta, respond_backfill
+from pulse.api.request_validation import optional_uuid
 from pulse.application import bf_research_service as S
 
 router = APIRouter(prefix="/v1/x/bf/research")
 LANE = "research"
 MAX_TRADES = 500
-
-
-def _uuid(raw: str | None, name: str) -> UUID | None:
-    if raw is None or raw == "":
-        return None
-    try:
-        return UUID(raw)
-    except ValueError as e:
-        raise ApiError(400, "INVALID_CONTRACT", f"{name} 不是合法的 UUID") from e
 
 
 def _warn(code: str, message: str, ref: str | None = None) -> dict:
@@ -38,7 +28,7 @@ def _warn(code: str, message: str, ref: str | None = None) -> dict:
 @router.get("/playbook-replay")
 def playbook_replay(request: Request, catalog_id: str | None = None, experiment_id: str | None = None, trades_limit: int = 50, conn=Depends(conn_dep)):
     principal(request)
-    eid = _uuid(experiment_id, "experiment_id")
+    eid = optional_uuid(experiment_id, "experiment_id")
     if (eid is None) == (not catalog_id):
         raise ApiError(400, "INVALID_CONTRACT", "catalog_id 与 experiment_id 必须且只能给一个")
     if not 1 <= trades_limit <= MAX_TRADES:
@@ -65,7 +55,7 @@ def experiments(request: Request, instance_id: str | None = None, purpose: str |
                 cursor: str | None = None, conn=Depends(conn_dep)):
     principal(request)
     try:
-        data = S.archive(conn, instance_id=_uuid(instance_id, "instance_id"), purpose=purpose or None, status=status or None, limit=limit, cursor=cursor or None)
+        data = S.archive(conn, instance_id=optional_uuid(instance_id, "instance_id"), purpose=purpose or None, status=status or None, limit=limit, cursor=cursor or None)
     except S.ResearchReadError as e:
         raise ApiError(e.status, e.code, e.message) from e
     return respond_backfill(LANE, "ExperimentArchive", data, meta(next_cursor=data["page"]["next_cursor"]))

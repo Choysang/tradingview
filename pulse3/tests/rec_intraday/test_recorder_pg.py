@@ -56,7 +56,7 @@ def test_native_day_same_dataset_columns_lineage_and_seal_facts(conn, lake, lega
     world = T.World(start(9, 58), [T.sealed(), T.plain()])
     svc, primary, _, rec = make(conn, lake, legacy_root, world)
     s = rec.run(CODES, T.DAY, time(10, 0, 30))
-    assert s.counts["polls_full"] == 3 and s.counts.get("step_errors", 0) == 0 and s.counts["flushes"] == 2     # 09:58 / 09:59 / 10:00 and two parts
+    assert s.counts["polls_full"] == 3 and s.counts.get("step_errors", 0) == 0 and s.counts["flushes"] == 4     # 09:58 / 09:59 / 10:00 + final flush (flush_every=1 default)
     man, df = day_frame(svc, lake)
     cov = man["coverage_document"]
     assert df.schema == pl.Schema(B.LR_SNAPSHOT_SCHEMA) and df.columns == list(B.LR_SNAPSHOT_SCHEMA)       # what the legacy import produces

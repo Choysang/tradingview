@@ -1,9 +1,12 @@
-"""One allow-list of models for every paid OpenAI call (E092/E100 live judgement and the alert fallback).
+"""One allow-list of models for every paid LLM call (OpenAI ``gpt-6-luna`` and Google Gemini ``gemini-4-neon``).
 
-Why: the user decided (2026-11-23) that every OpenAI API call uses ``gpt-6-luna``. A per-client default is not a guarantee (an environment variable such as ``PULSE_ALERT_MODEL`` can name
-anything), so both clients ask this guard before they build a request.
-Invariants: the allow-list is read from ``PULSE_LLM_ALLOWED_MODELS`` (comma separated, exact model ids, blanks ignored) at CALL time; unset or empty means ``gpt-6-luna`` only; a model outside the
-list raises ``ModelNotAllowed`` before any network I/O and before any ledger row (callers check on construction and again before a request); the message names the model and the list, never a key.
+Why: the user authorized ``gpt-6-luna`` (2026-11-23) and Google Gemini ``gemini-4-neon`` (2026-12-16) for paid LLM calls.
+A per-client default is not a guarantee (an environment variable such as ``PULSE_ALERT_MODEL`` can name anything), so every
+client asks this guard before it builds a request.
+Invariants: the allow-list is read from ``PULSE_LLM_ALLOWED_MODELS`` (comma separated, exact model ids, blanks ignored) at CALL time;
+unset or empty means ``gpt-6-luna`` and ``gemini-4-neon`` only; a model outside the list raises ``ModelNotAllowed`` before any network
+I/O and before any ledger row (callers check on construction and again before a request); the message names the model and the list,
+never a key.
 Not covered: prices (``domain.llm_live.rules``), which experiment may run (``domain.llm_live.experiments``).
 """
 from __future__ import annotations
@@ -12,7 +15,12 @@ import os
 from collections.abc import Mapping
 
 ENV_ALLOWED = "PULSE_LLM_ALLOWED_MODELS"
-DEFAULT_ALLOWED = ("gpt-6-luna",)
+DEFAULT_ALLOWED = ("gpt-6-luna", "gemini-4-neon")
+
+
+def provider_for_model(model: str) -> str:
+    """Route ``gemini-*`` models to Google Gemini API and all other models to OpenAI."""
+    return "gemini" if isinstance(model, str) and model.strip().lower().startswith("gemini-") else "openai"
 
 
 class ModelNotAllowed(RuntimeError):

@@ -22,6 +22,8 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any, Sequence
 
+import numpy as np
+
 
 @dataclass(frozen=True)
 class SimpleBar:
@@ -80,10 +82,89 @@ def _ema_series(vals: Sequence[float], n: int) -> list[float]:
     if not vals:
         return []
     k = 2.0 / (n + 1.0)
-    out = [vals[0]]
+    one_m_k = 1.0 - k
+    cur = vals[0]
+    out = [cur]
+    append = out.append
     for x in vals[1:]:
-        out.append(x * k + out[-1] * (1.0 - k))
+        cur = x * k + cur * one_m_k
+        append(cur)
     return out
+
+
+def _ema_last(vals: Sequence[float], n: int) -> float:
+    k = 2.0 / (n + 1.0)
+    one_m_k = 1.0 - k
+    cur = vals[0]
+    for x in vals[1:]:
+        cur = x * k + cur * one_m_k
+    return cur
+
+
+def _adx_series_np(
+    h: np.ndarray,
+    l: np.ndarray,
+    c: np.ndarray,
+    n: int = 14,
+    *,
+    tr_tail: np.ndarray | None = None,
+) -> tuple[list[float | None], list[float | None], list[float | None]]:
+    """Standard Wilder RMA smoothed (+DI, -DI, ADX) from NumPy OHLC arrays, exact 1:1 parity."""
+    m = int(h.size)
+    if m < n + 1 or n <= 0:
+        return [None] * m, [None] * m, [None] * m
+
+    up = h[1:] - h[:-1]
+    dn = l[:-1] - l[1:]
+    pdms = np.where((up > dn) & (up > 0.0), up, 0.0).tolist()
+    mdms = np.where((dn > up) & (dn > 0.0), dn, 0.0).tolist()
+    if tr_tail is None:
+        tr_arr = np.maximum(h[1:] - l[1:], np.maximum(np.abs(h[1:] - c[:-1]), np.abs(l[1:] - c[:-1])))
+    else:
+        tr_arr = tr_tail
+    trs = tr_arr.tolist()
+
+    adx_out: list[float | None] = [None] * m
+    pdi_out: list[float | None] = [None] * m
+    mdi_out: list[float | None] = [None] * m
+
+    tr_s = sum(trs[:n])
+    pdm_s = sum(pdms[:n])
+    mdm_s = sum(mdms[:n])
+    inv_n = 1.0 / n
+    nm1 = n - 1
+    dx_cnt = 0
+    dx_sum = 0.0
+    adx_val: float | None = None
+
+    for k in range(n - 1, len(trs)):
+        if k >= n:
+            tr_s = tr_s - (tr_s * inv_n) + trs[k]
+            pdm_s = pdm_s - (pdm_s * inv_n) + pdms[k]
+            mdm_s = mdm_s - (mdm_s * inv_n) + mdms[k]
+        bar_idx = k + 1
+        if tr_s <= 0.0:
+            pdi = 0.0
+            mdi = 0.0
+        else:
+            scale = 100.0 / tr_s
+            pdi = scale * pdm_s
+            mdi = scale * mdm_s
+        pdi_out[bar_idx] = pdi
+        mdi_out[bar_idx] = mdi
+        s_di = pdi + mdi
+        dx = 0.0 if s_di <= 0.0 else 100.0 * abs(pdi - mdi) / s_di
+        dx_cnt += 1
+        if dx_cnt < n:
+            dx_sum += dx
+        elif dx_cnt == n:
+            adx_val = (dx_sum + dx) * inv_n
+            adx_out[bar_idx] = adx_val
+        elif adx_val is not None:
+            adx_val = (adx_val * nm1 + dx) * inv_n
+            adx_out[bar_idx] = adx_val
+
+    return adx_out, pdi_out, mdi_out
 
 
 def _adx_series(
@@ -93,47 +174,10 @@ def _adx_series(
     m = len(bars)
     if m < n + 1 or n <= 0:
         return [None] * m, [None] * m, [None] * m
-
-    trs: list[float] = []
-    pdms: list[float] = []
-    mdms: list[float] = []
-    for i in range(1, m):
-        up = bars[i].h - bars[i - 1].h
-        dn = bars[i - 1].l - bars[i].l
-        pdms.append(up if (up > dn and up > 0.0) else 0.0)
-        mdms.append(dn if (dn > up and dn > 0.0) else 0.0)
-        trs.append(max(bars[i].h - bars[i].l, abs(bars[i].h - bars[i - 1].c), abs(bars[i].l - bars[i - 1].c)))
-
-    adx_out: list[float | None] = [None] * m
-    pdi_out: list[float | None] = [None] * m
-    mdi_out: list[float | None] = [None] * m
-
-    tr_s = sum(trs[:n])
-    pdm_s = sum(pdms[:n])
-    mdm_s = sum(mdms[:n])
-    dx_buf: list[float] = []
-    adx_val: float | None = None
-
-    for k in range(n - 1, len(trs)):
-        if k >= n:
-            tr_s = tr_s - (tr_s / n) + trs[k]
-            pdm_s = pdm_s - (pdm_s / n) + pdms[k]
-            mdm_s = mdm_s - (mdm_s / n) + mdms[k]
-        bar_idx = k + 1
-        pdi = 0.0 if tr_s <= 0.0 else 100.0 * pdm_s / tr_s
-        mdi = 0.0 if tr_s <= 0.0 else 100.0 * mdm_s / tr_s
-        pdi_out[bar_idx] = pdi
-        mdi_out[bar_idx] = mdi
-        dx = 0.0 if (pdi + mdi) <= 0.0 else 100.0 * abs(pdi - mdi) / (pdi + mdi)
-        dx_buf.append(dx)
-        if len(dx_buf) == n:
-            adx_val = sum(dx_buf) / n
-            adx_out[bar_idx] = adx_val
-        elif len(dx_buf) > n and adx_val is not None:
-            adx_val = (adx_val * (n - 1) + dx) / n
-            adx_out[bar_idx] = adx_val
-
-    return adx_out, pdi_out, mdi_out
+    h = np.fromiter((b.h for b in bars), dtype=np.float64, count=m)
+    l = np.fromiter((b.l for b in bars), dtype=np.float64, count=m)
+    c = np.fromiter((b.c for b in bars), dtype=np.float64, count=m)
+    return _adx_series_np(h, l, c, n)
 
 
 def _linreg_last(vals: Sequence[float]) -> float | None:
@@ -176,39 +220,67 @@ def _hma(vals: Sequence[float], n: int = 9) -> float | None:
     return _wma(diff_seq, sq)
 
 
+def _rsi_series_np(c: np.ndarray, n: int = 14) -> list[float | None]:
+    m = int(c.size)
+    if m < n + 1:
+        return [None] * m
+    diffs = np.diff(c)
+    gains = np.maximum(diffs, 0.0).tolist()
+    losses = np.maximum(-diffs, 0.0).tolist()
+    inv_n = 1.0 / n
+    nm1 = n - 1
+    out: list[float | None] = [None] * n
+    append = out.append
+    avg_g = sum(gains[:n]) * inv_n
+    avg_l = sum(losses[:n]) * inv_n
+    append(100.0 if avg_l == 0.0 else 100.0 - 100.0 / (1.0 + avg_g / avg_l))
+    for i in range(n, m - 1):
+        avg_g = (avg_g * nm1 + gains[i]) * inv_n
+        avg_l = (avg_l * nm1 + losses[i]) * inv_n
+        append(100.0 if avg_l == 0.0 else 100.0 - 100.0 / (1.0 + avg_g / avg_l))
+    return out
+
+
 def _rsi_series(closes: Sequence[float], n: int = 14) -> list[float | None]:
     if len(closes) < n + 1:
         return [None] * len(closes)
-    out: list[float | None] = [None] * n
-    gains = [max(0.0, closes[i] - closes[i - 1]) for i in range(1, n + 1)]
-    losses = [max(0.0, closes[i - 1] - closes[i]) for i in range(1, n + 1)]
-    avg_g = sum(gains) / n
-    avg_l = sum(losses) / n
-    out.append(100.0 if avg_l == 0 else 100.0 - 100.0 / (1.0 + avg_g / avg_l))
-    for i in range(n + 1, len(closes)):
-        chg = closes[i] - closes[i - 1]
-        avg_g = (avg_g * (n - 1) + max(0.0, chg)) / n
-        avg_l = (avg_l * (n - 1) + max(0.0, -chg)) / n
-        out.append(100.0 if avg_l == 0 else 100.0 - 100.0 / (1.0 + avg_g / avg_l))
+    return _rsi_series_np(np.asarray(closes, dtype=np.float64), n)
+
+
+def _tr_array_np(h: np.ndarray, l: np.ndarray, c: np.ndarray) -> np.ndarray:
+    m = int(h.size)
+    out = np.empty(m, dtype=np.float64)
+    out[0] = h[0] - l[0]
+    if m > 1:
+        pc = c[:-1]
+        out[1:] = np.maximum(h[1:] - l[1:], np.maximum(np.abs(h[1:] - pc), np.abs(l[1:] - pc)))
+    return out
+
+
+def _atr_from_tr(trs_list: list[float], n: int = 14) -> list[float | None]:
+    m = len(trs_list)
+    if m < 2 or m < n:
+        return [None] * m
+    inv_n = 1.0 / n
+    nm1 = n - 1
+    out: list[float | None] = [None] * (n - 1)
+    append = out.append
+    atr = sum(trs_list[:n]) * inv_n
+    append(atr)
+    for i in range(n, m):
+        atr = (atr * nm1 + trs_list[i]) * inv_n
+        append(atr)
     return out
 
 
 def _atr_series(bars: Sequence[SimpleBar], n: int = 14) -> list[float | None]:
-    if len(bars) < 2:
-        return [None] * len(bars)
-    trs = [bars[0].h - bars[0].l]
-    for i in range(1, len(bars)):
-        pc = bars[i - 1].c
-        trs.append(max(bars[i].h - bars[i].l, abs(bars[i].h - pc), abs(bars[i].l - pc)))
-    if len(trs) < n:
-        return [None] * len(bars)
-    out: list[float | None] = [None] * (n - 1)
-    atr = sum(trs[:n]) / n
-    out.append(atr)
-    for i in range(n, len(trs)):
-        atr = (atr * (n - 1) + trs[i]) / n
-        out.append(atr)
-    return out
+    m = len(bars)
+    if m < 2 or m < n:
+        return [None] * m
+    h = np.fromiter((b.h for b in bars), dtype=np.float64, count=m)
+    l = np.fromiter((b.l for b in bars), dtype=np.float64, count=m)
+    c = np.fromiter((b.c for b in bars), dtype=np.float64, count=m)
+    return _atr_from_tr(_tr_array_np(h, l, c).tolist(), n)
 
 
 def _rating_label(score: float | None) -> str:
@@ -257,29 +329,35 @@ def compute_tv_technical_rating(bars: Sequence[SimpleBar], timeframe: str) -> di
             "summary": empty, "moving_averages": empty, "oscillators": empty,
         }
     closes = [b.c for b in bars]
-    highs = [b.h for b in bars]
-    lows = [b.l for b in bars]
-    vols = [b.v for b in bars]
+    c_arr = np.asarray(closes, dtype=np.float64)
+    h_arr = np.fromiter((b.h for b in bars), dtype=np.float64, count=n)
+    l_arr = np.fromiter((b.l for b in bars), dtype=np.float64, count=n)
+    v_arr = np.fromiter((b.v for b in bars), dtype=np.float64, count=n)
     price = closes[-1]
 
     # 1. 15 Moving Averages
     ma_items: list[dict[str, Any]] = []
     for p in (10, 20, 30, 50, 100, 200):
-        sv = _sma(closes, p)
+        sv = float(c_arr[-p:].mean()) if n >= p else None
         sig = "unavailable" if sv is None else ("buy" if price > sv else ("sell" if price < sv else "neutral"))
         ma_items.append({"name": f"SMA({p})", "value": f"{sv:.2f}" if sv is not None else None, "signal": sig})
     for p in (10, 20, 30, 50, 100, 200):
         if n >= p:
-            ev = _ema_series(closes, p)[-1]
+            ev = _ema_last(closes, p)
             sig = "buy" if price > ev else ("sell" if price < ev else "neutral")
             ma_items.append({"name": f"EMA({p})", "value": f"{ev:.2f}", "signal": sig})
         else:
             ma_items.append({"name": f"EMA({p})", "value": None, "signal": "unavailable"})
 
     # VWMA(20)
-    if n >= 20 and sum(vols[-20:]) > 0:
-        vwma = sum(closes[-20 + i] * vols[-20 + i] for i in range(20)) / sum(vols[-20:])
-        ma_items.append({"name": "VWMA(20)", "value": f"{vwma:.2f}", "signal": "buy" if price > vwma else ("sell" if price < vwma else "neutral")})
+    if n >= 20:
+        v20 = v_arr[-20:]
+        v20_sum = float(v20.sum())
+        if v20_sum > 0.0:
+            vwma = float(np.dot(c_arr[-20:], v20)) / v20_sum
+            ma_items.append({"name": "VWMA(20)", "value": f"{vwma:.2f}", "signal": "buy" if price > vwma else ("sell" if price < vwma else "neutral")})
+        else:
+            ma_items.append({"name": "VWMA(20)", "value": None, "signal": "unavailable"})
     else:
         ma_items.append({"name": "VWMA(20)", "value": None, "signal": "unavailable"})
 
@@ -293,7 +371,7 @@ def compute_tv_technical_rating(bars: Sequence[SimpleBar], timeframe: str) -> di
 
     # Ichimoku Base Line (26)
     if n >= 26:
-        ichi_base = (max(highs[-26:]) + min(lows[-26:])) / 2.0
+        ichi_base = 0.5 * (float(h_arr[-26:].max()) + float(l_arr[-26:].min()))
         ma_items.append({"name": "IchimokuBase(26)", "value": f"{ichi_base:.2f}", "signal": "buy" if price > ichi_base else ("sell" if price < ichi_base else "neutral")})
     else:
         ma_items.append({"name": "IchimokuBase(26)", "value": None, "signal": "unavailable"})
@@ -302,7 +380,7 @@ def compute_tv_technical_rating(bars: Sequence[SimpleBar], timeframe: str) -> di
     osc_items: list[dict[str, Any]] = []
 
     # RSI(14)
-    rsis = _rsi_series(closes, 14)
+    rsis = _rsi_series_np(c_arr, 14)
     r_now = rsis[-1] if rsis else None
     r_prev = rsis[-2] if len(rsis) >= 2 else None
     if r_now is not None and r_prev is not None:
@@ -311,39 +389,40 @@ def compute_tv_technical_rating(bars: Sequence[SimpleBar], timeframe: str) -> di
     else:
         osc_items.append({"name": "RSI(14)", "value": None, "signal": "unavailable"})
 
-    # Stochastic %K(14, 3, 3)
+    # Stochastic %K(14, 3, 3) — only the last 5 raw_k values are needed for k_smooth[-3:]
     if n >= 18:
-        raw_k = []
-        for idx in range(13, n):
-            hh, ll = max(highs[idx - 13 : idx + 1]), min(lows[idx - 13 : idx + 1])
-            raw_k.append(50.0 if hh <= ll else 100.0 * (closes[idx] - ll) / (hh - ll))
-        k_smooth = [sum(raw_k[i - 2 : i + 1]) / 3.0 for i in range(2, len(raw_k))]
-        if len(k_smooth) >= 3:
-            k_val = k_smooth[-1]
-            d_val = sum(k_smooth[-3:]) / 3.0
-            sig = "buy" if (k_val < 20 and d_val < 20 and k_val > d_val) else ("sell" if (k_val > 80 and d_val > 80 and k_val < d_val) else "neutral")
-            osc_items.append({"name": "Stoch%K(14,3,3)", "value": f"{k_val:.2f}", "signal": sig})
-        else:
-            osc_items.append({"name": "Stoch%K(14,3,3)", "value": None, "signal": "unavailable"})
+        hh14 = np.lib.stride_tricks.sliding_window_view(h_arr[-18:], 14).max(axis=1)
+        ll14 = np.lib.stride_tricks.sliding_window_view(l_arr[-18:], 14).min(axis=1)
+        c5 = c_arr[-5:]
+        span = hh14 - ll14
+        raw_k5 = np.where(span <= 0.0, 50.0, 100.0 * (c5 - ll14) / np.where(span <= 0.0, 1.0, span))
+        k_s0 = float(raw_k5[0:3].mean())
+        k_s1 = float(raw_k5[1:4].mean())
+        k_val = float(raw_k5[2:5].mean())
+        d_val = (k_s0 + k_s1 + k_val) / 3.0
+        sig = "buy" if (k_val < 20 and d_val < 20 and k_val > d_val) else ("sell" if (k_val > 80 and d_val > 80 and k_val < d_val) else "neutral")
+        osc_items.append({"name": "Stoch%K(14,3,3)", "value": f"{k_val:.2f}", "signal": sig})
     else:
         osc_items.append({"name": "Stoch%K(14,3,3)", "value": None, "signal": "unavailable"})
 
-    # CCI(20)
+    # CCI(20) — only last 21 bars needed for n-1 and n-2
     if n >= 21:
-        tps = [(bars[i].h + bars[i].l + bars[i].c) / 3.0 for i in range(n)]
-        def _cci_at(idx: int) -> float:
-            win = tps[idx - 19 : idx + 1]
-            m = sum(win) / 20.0
-            md = sum(abs(x - m) for x in win) / 20.0
-            return 0.0 if md == 0 else (tps[idx] - m) / (0.015 * md)
-        c_now, c_prev = _cci_at(n - 1), _cci_at(n - 2)
+        tps21 = (h_arr[-21:] + l_arr[-21:] + c_arr[-21:]) / 3.0
+        w_now = tps21[1:]
+        m_now = float(w_now.mean())
+        md_now = float(np.abs(w_now - m_now).mean())
+        c_now = 0.0 if md_now == 0.0 else (float(tps21[-1]) - m_now) / (0.015 * md_now)
+        w_prev = tps21[:-1]
+        m_prev = float(w_prev.mean())
+        md_prev = float(np.abs(w_prev - m_prev).mean())
+        c_prev = 0.0 if md_prev == 0.0 else (float(tps21[-2]) - m_prev) / (0.015 * md_prev)
         sig = "buy" if (c_now < -100 and c_now > c_prev) else ("sell" if (c_now > 100 and c_now < c_prev) else "neutral")
         osc_items.append({"name": "CCI(20)", "value": f"{c_now:.2f}", "signal": sig})
     else:
         osc_items.append({"name": "CCI(20)", "value": None, "signal": "unavailable"})
 
     # ADX(14) — exact Wilder RMA smoothing
-    adx_ser, pdi_ser, mdi_ser = _adx_series(bars, 14)
+    adx_ser, pdi_ser, mdi_ser = _adx_series_np(h_arr, l_arr, c_arr, 14)
     adx_now = adx_ser[-1] if adx_ser else None
     adx_prev = adx_ser[-2] if len(adx_ser) >= 2 else None
     p_di = pdi_ser[-1] if pdi_ser else None
@@ -356,11 +435,11 @@ def compute_tv_technical_rating(bars: Sequence[SimpleBar], timeframe: str) -> di
     else:
         osc_items.append({"name": "ADX(14)", "value": None, "signal": "unavailable"})
 
-    # Awesome Oscillator (AO = SMA(hl2, 5) - SMA(hl2, 34))
+    # Awesome Oscillator (AO = SMA(hl2, 5) - SMA(hl2, 34)) — only last 35 bars needed
     if n >= 36:
-        hl2 = [(b.h + b.l) / 2.0 for b in bars]
-        ao_now = sum(hl2[-5:]) / 5.0 - sum(hl2[-34:]) / 34.0
-        ao_prev = sum(hl2[-6:-1]) / 5.0 - sum(hl2[-35:-1]) / 34.0
+        hl2_35 = 0.5 * (h_arr[-35:] + l_arr[-35:])
+        ao_now = float(hl2_35[-5:].mean()) - float(hl2_35[-34:].mean())
+        ao_prev = float(hl2_35[-6:-1].mean()) - float(hl2_35[-35:-1].mean())
         sig = "buy" if (ao_now > 0 and ao_now > ao_prev) or (ao_prev <= 0 < ao_now) else (
             "sell" if (ao_now < 0 and ao_now < ao_prev) or (ao_prev >= 0 > ao_now) else "neutral"
         )
@@ -381,36 +460,39 @@ def compute_tv_technical_rating(bars: Sequence[SimpleBar], timeframe: str) -> di
     if n >= 35:
         e12 = _ema_series(closes, 12)
         e26 = _ema_series(closes, 26)
-        dif = [e12[i] - e26[i] for i in range(n)]
-        dea = _ema_series(dif, 9)
-        sig = "buy" if dif[-1] > dea[-1] else ("sell" if dif[-1] < dea[-1] else "neutral")
-        osc_items.append({"name": "MACD(12,26,9)", "value": f"{dif[-1] - dea[-1]:.3f}", "signal": sig})
+        dif = [a - b for a, b in zip(e12, e26)]
+        dea_last = _ema_last(dif, 9)
+        sig = "buy" if dif[-1] > dea_last else ("sell" if dif[-1] < dea_last else "neutral")
+        osc_items.append({"name": "MACD(12,26,9)", "value": f"{dif[-1] - dea_last:.3f}", "signal": sig})
     else:
         osc_items.append({"name": "MACD(12,26,9)", "value": None, "signal": "unavailable"})
 
-    # StochRSI(3, 3, 14, 14)
-    valid_rsi = [x for x in rsis if x is not None]
+    # StochRSI(3, 3, 14, 14) — only last 18 valid_rsi values are needed for sr_k[-3:]
+    valid_rsi = rsis[14:] if len(rsis) > 14 and rsis[14] is not None else [x for x in rsis if x is not None]
     if len(valid_rsi) >= 18:
-        sr_raw = []
-        for i in range(13, len(valid_rsi)):
-            w = valid_rsi[i - 13 : i + 1]
-            lo_r, hi_r = min(w), max(w)
-            sr_raw.append(50.0 if hi_r <= lo_r else 100.0 * (valid_rsi[i] - lo_r) / (hi_r - lo_r))
-        sr_k = [sum(sr_raw[i - 2 : i + 1]) / 3.0 for i in range(2, len(sr_raw))]
-        sr_d = sum(sr_k[-3:]) / 3.0
-        sig = "buy" if (sr_k[-1] < 20 and sr_d < 20 and sr_k[-1] > sr_d) else (
-            "sell" if (sr_k[-1] > 80 and sr_d > 80 and sr_k[-1] < sr_d) else "neutral"
+        vr18 = np.asarray(valid_rsi[-18:], dtype=np.float64)
+        wins_r = np.lib.stride_tricks.sliding_window_view(vr18, 14)
+        lo_r = wins_r.min(axis=1)
+        hi_r = wins_r.max(axis=1)
+        r_span = hi_r - lo_r
+        sr5 = np.where(r_span <= 0.0, 50.0, 100.0 * (vr18[-5:] - lo_r) / np.where(r_span <= 0.0, 1.0, r_span))
+        sr_k0 = float(sr5[0:3].mean())
+        sr_k1 = float(sr5[1:4].mean())
+        sr_k2 = float(sr5[2:5].mean())
+        sr_d = (sr_k0 + sr_k1 + sr_k2) / 3.0
+        sig = "buy" if (sr_k2 < 20 and sr_d < 20 and sr_k2 > sr_d) else (
+            "sell" if (sr_k2 > 80 and sr_d > 80 and sr_k2 < sr_d) else "neutral"
         )
-        osc_items.append({"name": "StochRSI(14)", "value": f"{sr_k[-1]:.2f}", "signal": sig})
+        osc_items.append({"name": "StochRSI(14)", "value": f"{sr_k2:.2f}", "signal": sig})
     else:
         osc_items.append({"name": "StochRSI(14)", "value": None, "signal": "unavailable"})
 
     # Williams %R(14)
     if n >= 15:
-        def _wr(idx: int) -> float:
-            hh, ll = max(highs[idx - 13 : idx + 1]), min(lows[idx - 13 : idx + 1])
-            return -50.0 if hh <= ll else -100.0 * (hh - closes[idx]) / (hh - ll)
-        w_now, w_prev = _wr(n - 1), _wr(n - 2)
+        hh_now, ll_now = float(h_arr[-14:].max()), float(l_arr[-14:].min())
+        w_now = -50.0 if hh_now <= ll_now else -100.0 * (hh_now - closes[-1]) / (hh_now - ll_now)
+        hh_prev, ll_prev = float(h_arr[-15:-1].max()), float(l_arr[-15:-1].min())
+        w_prev = -50.0 if hh_prev <= ll_prev else -100.0 * (hh_prev - closes[-2]) / (hh_prev - ll_prev)
         sig = "buy" if (w_now < -80 and w_now > w_prev) else ("sell" if (w_now > -20 and w_now < w_prev) else "neutral")
         osc_items.append({"name": "Williams%R(14)", "value": f"{w_now:.2f}", "signal": sig})
     else:
@@ -418,27 +500,33 @@ def compute_tv_technical_rating(bars: Sequence[SimpleBar], timeframe: str) -> di
 
     # Bull Bear Power (13)
     if n >= 15:
-        e13 = _ema_series(closes, 13)
-        bull_now, bull_prev = highs[-1] - e13[-1], highs[-2] - e13[-2]
-        bear_now, bear_prev = lows[-1] - e13[-1], lows[-2] - e13[-2]
-        sig = "buy" if (e13[-1] > e13[-2] and bear_now < 0 and bear_now > bear_prev) else (
-            "sell" if (e13[-1] < e13[-2] and bull_now > 0 and bull_now < bull_prev) else "neutral"
+        k13 = 2.0 / 14.0
+        omk13 = 1.0 - k13
+        cur = closes[0]
+        prev_e13 = cur
+        for x in closes[1:]:
+            prev_e13 = cur
+            cur = x * k13 + cur * omk13
+        e13_now, e13_prev = cur, prev_e13
+        bull_now, bull_prev = float(h_arr[-1]) - e13_now, float(h_arr[-2]) - e13_prev
+        bear_now, bear_prev = float(l_arr[-1]) - e13_now, float(l_arr[-2]) - e13_prev
+        sig = "buy" if (e13_now > e13_prev and bear_now < 0 and bear_now > bear_prev) else (
+            "sell" if (e13_now < e13_prev and bull_now > 0 and bull_now < bull_prev) else "neutral"
         )
         osc_items.append({"name": "BullBearPower(13)", "value": f"{bull_now + bear_now:.2f}", "signal": sig})
     else:
         osc_items.append({"name": "BullBearPower(13)", "value": None, "signal": "unavailable"})
 
-    # Ultimate Oscillator (7, 14, 28)
+    # Ultimate Oscillator (7, 14, 28) — only last 28 bars needed
     if n >= 29:
-        bp, tr_u = [], []
-        for i in range(1, n):
-            min_l = min(lows[i], closes[i - 1])
-            max_h = max(highs[i], closes[i - 1])
-            bp.append(closes[i] - min_l)
-            tr_u.append(max(max_h - min_l, 1e-9))
-        a7 = sum(bp[-7:]) / sum(tr_u[-7:])
-        a14 = sum(bp[-14:]) / sum(tr_u[-14:])
-        a28 = sum(bp[-28:]) / sum(tr_u[-28:])
+        pc28 = c_arr[-29:-1]
+        min_l = np.minimum(l_arr[-28:], pc28)
+        max_h = np.maximum(h_arr[-28:], pc28)
+        bp28 = c_arr[-28:] - min_l
+        tr28 = np.maximum(max_h - min_l, 1e-9)
+        a7 = float(bp28[-7:].sum()) / float(tr28[-7:].sum())
+        a14 = float(bp28[-14:].sum()) / float(tr28[-14:].sum())
+        a28 = float(bp28.sum()) / float(tr28.sum())
         uo = 100.0 * (4.0 * a7 + 2.0 * a14 + a28) / 7.0
         sig = "buy" if uo > 70.0 else ("sell" if uo < 30.0 else "neutral")
         osc_items.append({"name": "UltimateOsc(7,14,28)", "value": f"{uo:.2f}", "signal": sig})
@@ -562,45 +650,67 @@ def compute_vpvr_profile(
     """TradingView exact 70% Value Area greedy two-pointer expansion + A-share chip winner ratio."""
     num_bins = max(4, int(num_bins))
     decay = min(1.0, max(0.5, float(decay_per_bar)))
-    sub = list(bars[-lookback:]) if bars else []
-    if len(sub) < 5 or sum(b.v for b in sub) <= 0:
+    sub = bars[-lookback:] if bars else ()
+    n_sub = len(sub)
+    if n_sub < 5:
         return {
             "available": False, "poc": None, "vah": None, "val": None,
             "winner_ratio": None, "concentration_90": None,
-            "lookback_bars": len(sub), "avg_chip_cost": None,
+            "lookback_bars": n_sub, "avg_chip_cost": None,
             "hvn_zones": [], "lvn_zones": [], "bins": [],
         }
-    p_min = min(b.l for b in sub)
-    p_max = max(b.h for b in sub)
+    v_arr = np.fromiter((b.v for b in sub), dtype=np.float64, count=n_sub)
+    if float(v_arr.sum()) <= 0.0:
+        return {
+            "available": False, "poc": None, "vah": None, "val": None,
+            "winner_ratio": None, "concentration_90": None,
+            "lookback_bars": n_sub, "avg_chip_cost": None,
+            "hvn_zones": [], "lvn_zones": [], "bins": [],
+        }
+    o_arr = np.fromiter((b.o for b in sub), dtype=np.float64, count=n_sub)
+    h_arr = np.fromiter((b.h for b in sub), dtype=np.float64, count=n_sub)
+    l_arr = np.fromiter((b.l for b in sub), dtype=np.float64, count=n_sub)
+    c_arr = np.fromiter((b.c for b in sub), dtype=np.float64, count=n_sub)
+
+    p_min = float(l_arr.min())
+    p_max = float(h_arr.max())
     if p_max <= p_min:
         p_max = p_min + 0.01
     step = (p_max - p_min) / num_bins
-    bin_vol = [0.0] * num_bins
-    bin_up = [0.0] * num_bins
+    inv_step = 1.0 / step
 
-    n_sub = len(sub)
-    for idx_b, b in enumerate(sub):
-        age = n_sub - 1 - idx_b
-        w = decay ** age
-        w_vol = max(0.0, b.v) * w
-        is_up = b.c >= b.o
-        lo_b, hi_b = b.l, b.h
-        if hi_b <= lo_b + 1e-6:
-            target_idx = min(num_bins - 1, max(0, int((b.c - p_min) / step)))
-            bin_vol[target_idx] += w_vol
-            if is_up:
-                bin_up[target_idx] += w_vol
-            continue
-        bar_span = hi_b - lo_b
-        for idx in range(num_bins):
-            b_lo = p_min + idx * step
-            b_hi = b_lo + step
-            overlap = max(0.0, min(hi_b, b_hi) - max(lo_b, b_lo))
-            if overlap > 0:
-                alloc = w_vol * (overlap / bar_span)
-                bin_vol[idx] += alloc
-                if is_up:
-                    bin_up[idx] += alloc
+    w_vol = np.maximum(0.0, v_arr) * (decay ** np.arange(n_sub - 1, -1, -1, dtype=np.float64))
+    is_up = c_arr >= o_arr
+    span = h_arr - l_arr
+    pos_mask = w_vol > 0.0
+    flat_mask = pos_mask & (span <= 1e-6)
+    range_mask = pos_mask & (~flat_mask)
+
+    bin_vol_arr = np.zeros(num_bins, dtype=np.float64)
+    bin_up_arr = np.zeros(num_bins, dtype=np.float64)
+
+    if np.any(flat_mask):
+        t_idx = np.clip(((c_arr[flat_mask] - p_min) * inv_step).astype(np.int64), 0, num_bins - 1)
+        wv_f = w_vol[flat_mask]
+        np.add.at(bin_vol_arr, t_idx, wv_f)
+        up_f = is_up[flat_mask]
+        if np.any(up_f):
+            np.add.at(bin_up_arr, t_idx[up_f], wv_f[up_f])
+
+    if np.any(range_mask):
+        bin_lo = p_min + np.arange(num_bins, dtype=np.float64) * step
+        bin_hi = bin_lo + step
+        lo_r = l_arr[range_mask][:, None]
+        hi_r = h_arr[range_mask][:, None]
+        ov = np.maximum(0.0, np.minimum(hi_r, bin_hi[None, :]) - np.maximum(lo_r, bin_lo[None, :]))
+        alloc = ov * (w_vol[range_mask] / span[range_mask])[:, None]
+        bin_vol_arr += alloc.sum(axis=0)
+        up_r = is_up[range_mask]
+        if np.any(up_r):
+            bin_up_arr += alloc[up_r].sum(axis=0)
+
+    bin_vol = bin_vol_arr.tolist()
+    bin_up = bin_up_arr.tolist()
 
     total_vol = sum(bin_vol) or 1.0
     poc_idx = max(range(num_bins), key=lambda i: bin_vol[i])
@@ -717,13 +827,21 @@ def compute_pro_signals_and_markers(bars: Sequence[SimpleBar]) -> tuple[dict[str
     highs = [b.h for b in bars]
     lows = [b.l for b in bars]
     vols = [b.v for b in bars]
-    atrs = _atr_series(bars, 14)
+    c_arr = np.asarray(closes, dtype=np.float64)
+    h_arr = np.asarray(highs, dtype=np.float64)
+    l_arr = np.asarray(lows, dtype=np.float64)
+    v_arr = np.asarray(vols, dtype=np.float64)
+
+    # Compute True Range ONCE in NumPy and reuse across ATR(14), ATR(10), ATR(20), and ADX(14)
+    tr_arr = _tr_array_np(h_arr, l_arr, c_arr)
+    trs_list = tr_arr.tolist()
+    atrs = _atr_from_tr(trs_list, 14)
     atr_now = atrs[-1]
-    adx_ser, _, _ = _adx_series(bars, 14)
+    adx_ser, _, _ = _adx_series_np(h_arr, l_arr, c_arr, 14, tr_tail=tr_arr[1:])
     adx_now = adx_ser[-1] if adx_ser else None
 
     # 1. SuperTrend (10, 3.0)
-    atrs10 = _atr_series(bars, 10)
+    atrs10 = _atr_from_tr(trs_list, 10)
     st_dir = "bullish"
     st_lvl = closes[-1]
     final_up = 0.0
@@ -752,25 +870,20 @@ def compute_pro_signals_and_markers(bars: Sequence[SimpleBar]) -> tuple[dict[str
         st_lvl = final_dn if st_dir == "bullish" else final_up
 
     # 2. Bollinger Bands (20, 2.0) vs Keltner Channels (20, 1.5) Squeeze & LazyBear Momentum
-    atrs20 = _atr_series(bars, 20)
+    atrs20 = _atr_from_tr(trs_list, 20)
     sq_state = "normal"
     bb_kc_squeeze_on: bool | None = None
     squeeze_mom_str: str | None = None
     if n >= 22 and atrs20[-1] is not None and atrs20[-2] is not None:
-        def _in_sq(idx: int) -> bool:
-            win = closes[idx - 19 : idx + 1]
-            m = sum(win) / 20.0
-            sd = math.sqrt(sum((x - m) ** 2 for x in win) / 20.0)
-            kc_w = 1.5 * (atrs20[idx] or 0.0)
-            return 2.0 * sd <= kc_w
-
-        now_sq = _in_sq(n - 1)
-        prev_sq = _in_sq(n - 2)
+        sd_now = float(c_arr[-20:].std(ddof=0))
+        sd_prev = float(c_arr[-21:-1].std(ddof=0))
+        now_sq = 2.0 * sd_now <= 1.5 * (atrs20[-1] or 0.0)
+        prev_sq = 2.0 * sd_prev <= 1.5 * (atrs20[-2] or 0.0)
         bb_kc_squeeze_on = now_sq
         if now_sq:
             sq_state = "squeeze_on"
         elif prev_sq and not now_sq:
-            sq_state = "squeeze_fired_up" if closes[-1] > sum(closes[-20:]) / 20.0 else "squeeze_fired_down"
+            sq_state = "squeeze_fired_up" if closes[-1] > float(c_arr[-20:].mean()) else "squeeze_fired_down"
             raw_markers.append((n - 1, {
                 "time": bars[-1].d.isoformat(),
                 "position": "belowBar" if sq_state == "squeeze_fired_up" else "aboveBar",
@@ -781,25 +894,23 @@ def compute_pro_signals_and_markers(bars: Sequence[SimpleBar]) -> tuple[dict[str
 
     # LazyBear center-deviation linear regression momentum
     if n >= 24:
-        dev_vals: list[float] = []
         start_j = max(19, n - 20)
-        for j in range(start_j, n):
-            hh20 = max(highs[j - 19 : j + 1])
-            ll20 = min(lows[j - 19 : j + 1])
-            sma20 = sum(closes[j - 19 : j + 1]) / 20.0
-            midline = 0.5 * (0.5 * (hh20 + ll20) + sma20)
-            dev_vals.append(closes[j] - midline)
+        win_start = start_j - 19
+        hh20 = np.lib.stride_tricks.sliding_window_view(h_arr[win_start:n], 20).max(axis=1)
+        ll20 = np.lib.stride_tricks.sliding_window_view(l_arr[win_start:n], 20).min(axis=1)
+        sma20 = np.lib.stride_tricks.sliding_window_view(c_arr[win_start:n], 20).mean(axis=1)
+        dev_vals = (c_arr[start_j:n] - 0.5 * (0.5 * (hh20 + ll20) + sma20)).tolist()
         sq_mom = _linreg_last(dev_vals)
         if sq_mom is not None and math.isfinite(sq_mom):
             squeeze_mom_str = f"{sq_mom:.3f}"
 
     # 3. Anchored VWAP (20-bar)
-    anchor_sub = bars[-20:]
-    v_sum20 = sum(b.v for b in anchor_sub)
-    avwap20 = (sum(((b.h + b.l + b.c) / 3.0) * b.v for b in anchor_sub) / v_sum20) if v_sum20 > 0 else None
+    v20 = v_arr[-20:]
+    v_sum20 = float(v20.sum())
+    avwap20 = (float(np.dot((h_arr[-20:] + l_arr[-20:] + c_arr[-20:]) / 3.0, v20)) / v_sum20) if v_sum20 > 0.0 else None
 
     # 4. RVOL 20d
-    prev_v19 = sum(vols[-20:-1]) / 19.0 if len(vols) >= 20 else 0.0
+    prev_v19 = float(v_arr[-20:-1].mean()) if n >= 20 else 0.0
     rvol = (vols[-1] / prev_v19) if prev_v19 > 0 else None
 
     # 5. Causal Multi-Point MACD & RSI Divergence + MACD Crosses + KDJ Crosses (zero lookahead)
@@ -808,19 +919,25 @@ def compute_pro_signals_and_markers(bars: Sequence[SimpleBar]) -> tuple[dict[str
     if n >= 40:
         e12 = _ema_series(closes, 12)
         e26 = _ema_series(closes, 26)
-        dif = [e12[i] - e26[i] for i in range(n)]
+        dif = [a - b for a, b in zip(e12, e26)]
         dea = _ema_series(dif, 9)
-        hist = [dif[i] - dea[i] for i in range(n)]
-        rsis = _rsi_series(closes, 14)
+        hist = [a - b for a, b in zip(dif, dea)]
+        rsis = _rsi_series_np(c_arr, 14)
 
         last_bot_mark = -99
         last_top_mark = -99
         last_rsi_bot = -99
         last_rsi_top = -99
         scan_start = max(40, n - 60)
-        for t in range(scan_start, n):
-            rec_lo_i = min(range(t - 7, t + 1), key=lambda k: lows[k])
-            pri_lo_i = min(range(t - 31, t - 8), key=lambda k: lows[k])
+        # Precompute argmin/argmax for recent (8-bar) and prior (23-bar) windows in C via sliding_window_view
+        rec_lo_offs = np.lib.stride_tricks.sliding_window_view(l_arr[scan_start - 7 : n], 8).argmin(axis=1).tolist()
+        pri_lo_offs = np.lib.stride_tricks.sliding_window_view(l_arr[scan_start - 31 : n - 9], 23).argmin(axis=1).tolist()
+        rec_hi_offs = np.lib.stride_tricks.sliding_window_view(h_arr[scan_start - 7 : n], 8).argmax(axis=1).tolist()
+        pri_hi_offs = np.lib.stride_tricks.sliding_window_view(h_arr[scan_start - 31 : n - 9], 23).argmax(axis=1).tolist()
+
+        for step_i, t in enumerate(range(scan_start, n)):
+            rec_lo_i = (t - 7) + rec_lo_offs[step_i]
+            pri_lo_i = (t - 31) + pri_lo_offs[step_i]
             if lows[rec_lo_i] < lows[pri_lo_i] * 0.995 and hist[rec_lo_i] > hist[pri_lo_i] and hist[t] > hist[t - 1]:
                 if t >= n - 6:
                     macd_div = "bullish_bottom_div"
@@ -828,8 +945,8 @@ def compute_pro_signals_and_markers(bars: Sequence[SimpleBar]) -> tuple[dict[str
                     last_bot_mark = rec_lo_i
                     raw_markers.append((rec_lo_i, {"time": bars[rec_lo_i].d.isoformat(), "position": "belowBar", "shape": "arrowUp", "tone": "buy", "text": "MACD底背离(E060)"}))
 
-            rec_hi_i = max(range(t - 7, t + 1), key=lambda k: highs[k])
-            pri_hi_i = max(range(t - 31, t - 8), key=lambda k: highs[k])
+            rec_hi_i = (t - 7) + rec_hi_offs[step_i]
+            pri_hi_i = (t - 31) + pri_hi_offs[step_i]
             if highs[rec_hi_i] > highs[pri_hi_i] * 1.005 and hist[rec_hi_i] < hist[pri_hi_i] and hist[t] < hist[t - 1]:
                 if t >= n - 6:
                     macd_div = "bearish_top_div"
@@ -862,29 +979,35 @@ def compute_pro_signals_and_markers(bars: Sequence[SimpleBar]) -> tuple[dict[str
 
     # KDJ(9, 3, 3) Low Golden Cross & High Death Cross
     if n >= 20:
+        hh9_arr = np.lib.stride_tricks.sliding_window_view(h_arr, 9).max(axis=1)
+        ll9_arr = np.lib.stride_tricks.sliding_window_view(l_arr, 9).min(axis=1)
+        span9 = hh9_arr - ll9_arr
+        rsv_list = np.where(span9 <= 0.0, 50.0, 100.0 * (c_arr[8:] - ll9_arr) / np.where(span9 <= 0.0, 1.0, span9)).tolist()
         k_val, d_val = 50.0, 50.0
-        for i in range(8, n):
-            hh9 = max(highs[i - 8 : i + 1])
-            ll9 = min(lows[i - 8 : i + 1])
-            rsv = 50.0 if hh9 <= ll9 else 100.0 * (closes[i] - ll9) / (hh9 - ll9)
+        mark_from = max(12, n - 45)
+        for idx_r, rsv in enumerate(rsv_list):
+            i = idx_r + 8
             k_prev, d_prev = k_val, d_val
             k_val = (2.0 * k_prev + rsv) / 3.0
             d_val = (2.0 * d_prev + k_val) / 3.0
-            if i >= max(12, n - 45):
+            if i >= mark_from:
                 if k_prev <= d_prev and k_val > d_val and k_val < 35.0:
                     raw_markers.append((i, {"time": bars[i].d.isoformat(), "position": "belowBar", "shape": "circle", "tone": "buy", "text": "KDJ低位金叉"}))
                 elif k_prev >= d_prev and k_val < d_val and k_val > 75.0:
                     raw_markers.append((i, {"time": bars[i].d.isoformat(), "position": "aboveBar", "shape": "circle", "tone": "sell", "text": "KDJ高位死叉"}))
 
     # Volume Breakout markers in recent 45 sessions
-    last_bo = -99
-    for i in range(max(20, n - 45), n):
-        avg_v20 = sum(vols[i - 20 : i]) / 20.0
-        prev_hi20 = max(closes[i - 20 : i])
-        if avg_v20 > 0 and vols[i] >= 1.8 * avg_v20 and closes[i] > prev_hi20 and closes[i] > bars[i].o:
-            if i - last_bo >= 4:
-                last_bo = i
-                raw_markers.append((i, {"time": bars[i].d.isoformat(), "position": "belowBar", "shape": "arrowUp", "tone": "buy", "text": "放量突破"}))
+    bo_start = max(20, n - 45)
+    if bo_start < n:
+        avg_v20_list = np.lib.stride_tricks.sliding_window_view(v_arr[bo_start - 20 : n - 1], 20).mean(axis=1).tolist()
+        prev_hi20_list = np.lib.stride_tricks.sliding_window_view(c_arr[bo_start - 20 : n - 1], 20).max(axis=1).tolist()
+        last_bo = -99
+        for off, i in enumerate(range(bo_start, n)):
+            avg_v20 = avg_v20_list[off]
+            if avg_v20 > 0.0 and vols[i] >= 1.8 * avg_v20 and closes[i] > prev_hi20_list[off] and closes[i] > bars[i].o:
+                if i - last_bo >= 4:
+                    last_bo = i
+                    raw_markers.append((i, {"time": bars[i].d.isoformat(), "position": "belowBar", "shape": "arrowUp", "tone": "buy", "text": "放量突破"}))
 
     # 6. A-Share Volume Structure Patterns
     vol_pats: list[str] = []

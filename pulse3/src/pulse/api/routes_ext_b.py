@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import csv
 import io
-import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
@@ -28,6 +27,7 @@ from pulse.api import deps
 from pulse.api.auth import principal
 from pulse.api.deps import conn_dep
 from pulse.api.envelope import ApiError, meta, respond_ext
+from pulse.api.request_validation import check_params, check_request, integer_field, query_value
 from pulse.application import bindings as B
 from pulse.application import playbook_service as PS
 from pulse.application import screen_service as S
@@ -41,56 +41,41 @@ def lake() -> LakeStore:
     return LakeStore(config.load().lake_root)
 
 
-def _ext_version() -> str:
-    return contracts._load("extension.schema.json")["x-contract-version"]
-
-
 # ---- request handling -----------------------------------------------------------------------------------------
-def _coerce(raw: Any) -> Any:
-    if isinstance(raw, str) and raw[:1] in ("{", "["):
-        try:
-            return json.loads(raw)
-        except ValueError as e:
-            raise ApiError(400, "INVALID_CONTRACT", "对象参数不是合法 JSON") from e
-    return raw
 
 
 def _num(raw: str) -> Any:
-    return int(raw) if raw.lstrip("-").isdigit() else raw
+    if not raw.removeprefix("-").isdecimal():
+        return raw
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ApiError(400, "INVALID_CONTRACT", "整数参数超出支持范围") from exc
 
 
 def params_of(op: str, request: Request) -> dict[str, Any]:
     """Query string -> ``<op>Request`` (checked against the extension contract). Dotted keys build objects."""
-    props = contracts._load("extension.schema.json")["$defs"][f"{op}Request"]["properties"]
+    props = contracts.schema(contracts.EXT_ID)["$defs"][f"{op}Request"]["properties"]
     out: dict[str, Any] = {}
-    unknown = []
+    check_params(request, props, dotted=True)
     for k in request.query_params:
         head, _, tail = k.partition(".")
-        if head not in props:
-            unknown.append(k)
-            continue
-        vals = request.query_params.getlist(k)
+        raw = request.query_params.getlist(k)[0]
         if not tail:
-            raw = vals[0]
-            out[head] = _coerce(raw) if raw != "" else None
-            if out[head] is None:
-                del out[head]
+            if raw:
+                out[head] = query_value(raw)
+            else:
+                out.pop(head, None)
         else:
             obj = out.setdefault(head, {})
-            if vals[0] != "":
-                obj[tail] = _num(vals[0]) if tail == "limit" else vals[0]
-    if unknown:
-        raise ApiError(400, "INVALID_CONTRACT", "未知参数: " + ", ".join(sorted(unknown)),
-                       field_errors=[{"path": "/" + u, "code": "unknown_parameter", "message": "不在请求合同中"} for u in unknown])
+            if not isinstance(obj, dict):
+                raise ApiError(400, "INVALID_CONTRACT", f"{head} 必须是对象")
+            if raw:
+                obj[tail] = _num(raw) if tail == "limit" else raw
     for name, spec in props.items():
-        if name in out and "Integer" in str(spec) and isinstance(out[name], str):
+        if isinstance(out.get(name), str) and integer_field(spec):
             out[name] = _num(out[name])
-    try:
-        contracts.check(f"{op}Request", out, contracts.EXT_ID)
-    except contracts.ContractViolation as e:
-        raise ApiError(400, "INVALID_CONTRACT", "请求参数不符合合同",
-                       field_errors=[{"path": x.split(":", 1)[0] or "/", "code": "invalid", "message": x.split(":", 1)[-1].strip()[:200]}
-                                     for x in e.errors[:10]]) from e
+    check_request(f"{op}Request", out, contracts.EXT_ID, "请求参数不符合合同")
     return out
 
 
@@ -101,17 +86,13 @@ def _as_api(e: Exception) -> ApiError:
 def _command(conn, op: str, request: Request, body: dict, header_key: str, handler) -> dict:
     """Authenticate, check the body against the contract, then run ``handler(pid)`` once per (principal, op, key)."""
     pid = principal(request)
-    try:
-        contracts.check(f"{op}Request", body, contracts.EXT_ID)
-    except contracts.ContractViolation as e:
-        raise ApiError(400, "INVALID_CONTRACT", "请求不符合合同",
-                       field_errors=[{"path": x.split(":", 1)[0] or "/", "code": "invalid", "message": x.split(":", 1)[-1].strip()[:200]} for x in e.errors[:10]]) from e
+    check_request(f"{op}Request", body, contracts.EXT_ID)
     if header_key != body["idempotency_key"]:
         raise ApiError(400, "INVALID_CONTRACT", "Idempotency-Key 头必须等于请求体 idempotency_key")
     try:
         res = PgCommandStore(conn).execute(
             principal_id=pid, operation_id=op, idempotency_key=header_key, request=body, response_contract_id=contracts.EXT_ID,
-            response_schema_version=_ext_version(), handler=lambda c: handler(pid), ttl=TTL)
+            response_schema_version=contracts.schema(contracts.EXT_ID)["x-contract-version"], handler=lambda c: handler(pid), ttl=TTL)
     except Conflict as e:
         raise ApiError(409, "IDEMPOTENCY_CONFLICT", str(e)) from e
     except (S.ScreenError, PS.StrategyError) as e:

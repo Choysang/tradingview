@@ -53,7 +53,7 @@ LEGACY_SOURCE = "legacy_warehouse"
 TOPIC_WORDS = ("政府补助", "回购", "减持", "增持", "分红", "权益分派", "业绩预告", "业绩快报", "中标", "合同", "订单", "重组", "收购", "诉讼", "仲裁",
                "立案", "问询函", "监管函", "质押", "股权激励", "定向增发", "可转债", "年度报告", "半年度报告", "季度报告", "控制权")
 ALL_SOURCE_ROWS = {**eastmoney_news.SOURCE_ROWS, **cls_news.SOURCE_ROWS, **guba.SOURCE_ROWS, **lhb.SOURCE_ROWS, **fundflow.SOURCE_ROWS}
-ALL_SPECS = [eastmoney_news.SPEC, cls_news.SPEC, guba.SPEC, *lhb.SPECS.values(), fundflow.SPEC]
+ALL_SPECS = [eastmoney_news.SPEC, cls_news.SPEC, guba.SPEC, *lhb.SPECS.values(), fundflow.SPEC, fundflow.SINA_SPEC]
 _NEWS = {"eastmoney": (eastmoney_news, feeds.parse_eastmoney_news), "cls": (cls_news, feeds.parse_cls_roll)}
 
 
@@ -104,13 +104,14 @@ class IntelligenceService:
             ingest_repo.add_batch_member(self.conn, batch_id, rid, cap.fetched_at)
         return rid
 
-    def _bad_page(self, spec, partition: str, exc: Exception, body: bytes, s: Summary, label: str) -> None:
+    def _bad_page(self, spec, partition: str, exc: Exception, body: bytes, s: Summary, label: str) -> str:
         text = body[:2000].decode("utf-8", errors="replace").lower()
         login = any(w in text for w in ("login", "captcha", "验证", "登录"))
         outcome = "auth_required" if (isinstance(exc, NotData) and login) else ("schema_changed" if isinstance(exc, SchemaChanged) else "parse_error")
         self.data.record_attempt(spec, partition, outcome, error_code=str(exc)[:80])
         s.add(f"pages_{outcome}")
         s.notes.append(f"{label}: {exc}; canonical paused, raw kept")
+        return outcome
 
     def _finish_batch(self, spec, partition: str, batch_id: uuid.UUID, cursor: dict, watermark: datetime | None) -> None:
         with self.conn.transaction():
@@ -439,6 +440,14 @@ class IntelligenceService:
     def ingest_community(self, adapter, codes: Sequence[str], *, pages: int = 2, window_hours: int = 24) -> Summary:
         s = Summary("community guba")
         spec = guba.SPEC
+        ep = self.conn.execute(
+            "SELECT enabled FROM core.source_endpoint WHERE source_id=%s AND endpoint_id=%s"
+            " AND source_schema_version=%s AND mapping_version=%s",
+            spec.key,
+        ).fetchone()
+        if ep is not None and not bool(ep["enabled"]):
+            s.notes.append("community guba endpoint paused (enabled=false); skipped without requests")
+            return s
         for code in codes:
             partition = code
             iid = self._instrument(code)
@@ -449,6 +458,7 @@ class IntelligenceService:
             collected: list[tuple[feeds.GubaPost, uuid.UUID]] = []
             sampled_at = None
             fetched = 0
+            auth_stopped = False
             try:
                 for page in range(1, pages + 1):
                     cap = self._fetch(spec, partition, lambda p=page: adapter.page(code, p))
@@ -459,7 +469,9 @@ class IntelligenceService:
                     try:
                         parsed = feeds.parse_guba_list(cap.body)
                     except (NotData, SchemaChanged) as exc:
-                        self._bad_page(spec, partition, exc, cap.body, s, f"{code} page {page}")
+                        outcome = self._bad_page(spec, partition, exc, cap.body, s, f"{code} page {page}")
+                        if outcome == "auth_required":
+                            auth_stopped = True
                         break
                     collected += [(p, raw_id) for p in parsed.posts]
                     ws = sampled_at - timedelta(hours=window_hours)
@@ -470,7 +482,10 @@ class IntelligenceService:
                     ingest_repo.commit_raw(self.conn, batch_id, self.clock())
                 if not collected or sampled_at is None:
                     with self.conn.transaction():
-                        ingest_repo.set_batch_state(self.conn, batch_id, "FAILED", failure_code="no_parsable_page")
+                        ingest_repo.set_batch_state(self.conn, batch_id, "FAILED", failure_code="auth_required" if auth_stopped else "no_parsable_page")
+                    if auth_stopped:
+                        s.notes.append("guba_stopped_on_first_auth_required")
+                        break
                     continue
                 self._normalize_community(spec, partition, batch_id, code, iid, collected, sampled_at, window_hours, fetched, s)
             except SourceBlocked:
@@ -660,25 +675,66 @@ class IntelligenceService:
         return s
 
     # ---- fund flow ----------------------------------------------------------------------------------------------------------
-    def ingest_fundflow(self, adapter, codes: Sequence[str], *, limit: int = 10) -> Summary:
-        s = Summary("fundflow eastmoney")
-        spec = fundflow.SPEC
+    def ingest_fundflow(self, adapter, codes: Sequence[str], *, limit: int = 10, sina_adapter=None) -> Summary:
+        s = Summary("fundflow eastmoney+sina_fallback" if sina_adapter is not None else "fundflow eastmoney")
+        em_spec = fundflow.SPEC
+        sina_spec = fundflow.SINA_SPEC
+        em_consec_fail = 0
+        use_sina_only = False
+
+        def _fetch_sina(code: str, iid: uuid.UUID) -> None:
+            batch_id, owner = self._batch(sina_spec, code)
+            try:
+                cap = self._fetch(sina_spec, code, lambda c=code: sina_adapter.daykline(c, limit))
+                raw_id = self._store(sina_spec, batch_id, cap, owner)
+                s.add("sina_pages_fetched")
+                try:
+                    parsed = fundflow.parse_sina_fundflow(cap.body, code)
+                except (NotData, SchemaChanged) as exc:
+                    self._bad_page(sina_spec, code, exc, cap.body, s, code)
+                    with self.conn.transaction():
+                        ingest_repo.commit_raw(self.conn, batch_id, self.clock())
+                        ingest_repo.set_batch_state(self.conn, batch_id, "FAILED", failure_code="unparsable")
+                    return
+                with self.conn.transaction():
+                    ingest_repo.commit_raw(self.conn, batch_id, self.clock())
+                new = self._normalize_funding(
+                    code, iid, raw_id, parsed, cap.fetched_at, s,
+                    source_id=fundflow.SINA_SOURCE_ID,
+                    obs_builder=funding.observations_from_sina_days,
+                )
+                self._finish_batch(sina_spec, code, batch_id, {"days": len(parsed.days)}, None)
+                self.data.record_attempt(sina_spec, code, "success_data" if parsed.days else "success_empty", new_records=new, newest_content_at=None,
+                                         content_expected_now=False, canonical_ready=bool(parsed.days))
+            except SourceBlocked:
+                self._blocked(batch_id, owner, s, fundflow.SINA_SOURCE_ID)
+                raise
+            except TransportFailure as exc:
+                self._transport_failed(batch_id, s, f"{fundflow.SINA_SOURCE_ID}/{code}", exc)
+            finally:
+                self.lake.release(owner)
+
         for code in codes:
             iid = self._instrument(code)
             if iid is None:
                 s.notes.append(f"{code}: instrument not registered; skipped")
                 continue
-            batch_id, owner = self._batch(spec, code)
+            if use_sina_only and sina_adapter is not None:
+                _fetch_sina(code, iid)
+                continue
+            batch_id, owner = self._batch(em_spec, code)
+            em_dropped = False
             try:
-                cap = self._fetch(spec, code, lambda c=code: adapter.daykline(c, limit))
-                raw_id = self._store(spec, batch_id, cap, owner)
+                cap = self._fetch(em_spec, code, lambda c=code: adapter.daykline(c, limit))
+                raw_id = self._store(em_spec, batch_id, cap, owner)
                 s.add("pages_fetched")
+                em_consec_fail = 0
                 try:
                     parsed = feeds.parse_fundflow(cap.body)
                     if not parsed.empty_success and parsed.code != code:
                         raise SchemaChanged(f"code_mismatch:{parsed.code}")
                 except (NotData, SchemaChanged) as exc:
-                    self._bad_page(spec, code, exc, cap.body, s, code)
+                    self._bad_page(em_spec, code, exc, cap.body, s, code)
                     with self.conn.transaction():
                         ingest_repo.commit_raw(self.conn, batch_id, self.clock())
                         ingest_repo.set_batch_state(self.conn, batch_id, "FAILED", failure_code="unparsable")
@@ -686,26 +742,44 @@ class IntelligenceService:
                 with self.conn.transaction():
                     ingest_repo.commit_raw(self.conn, batch_id, self.clock())
                 new = self._normalize_funding(code, iid, raw_id, parsed, cap.fetched_at, s)
-                self._finish_batch(spec, code, batch_id, {"days": len(parsed.days)}, None)
-                self.data.record_attempt(spec, code, "success_data" if parsed.days else "success_empty", new_records=new, newest_content_at=None,
+                self._finish_batch(em_spec, code, batch_id, {"days": len(parsed.days)}, None)
+                self.data.record_attempt(em_spec, code, "success_data" if parsed.days else "success_empty", new_records=new, newest_content_at=None,
                                          content_expected_now=False, canonical_ready=bool(parsed.days))
             except SourceBlocked:
                 self._blocked(batch_id, owner, s, fundflow.SOURCE_ID)
                 raise
             except TransportFailure as exc:
                 self._transport_failed(batch_id, s, f"{fundflow.SOURCE_ID}/{code}", exc)
+                em_consec_fail += 1
+                em_dropped = True
             finally:
                 self.lake.release(owner)
+            if em_dropped and sina_adapter is not None:
+                if em_consec_fail >= 2:
+                    use_sina_only = True
+                    s.notes.append("eastmoney_fund_flow unreachable; switched remaining codes to sina_fund_flow")
+                _fetch_sina(code, iid)
         return s
 
-    def _normalize_funding(self, code, iid, raw_id, parsed, fetched_at: datetime, s: Summary) -> int:
+    def _normalize_funding(
+        self,
+        code,
+        iid,
+        raw_id,
+        parsed,
+        fetched_at: datetime,
+        s: Summary,
+        *,
+        source_id: str = fundflow.SOURCE_ID,
+        obs_builder=funding.observations_from_days,
+    ) -> int:
         new = 0
         now = self.clock()
         with self.conn.transaction():
-            for o in funding.observations_from_days(parsed.days, code):
+            for o in obs_builder(parsed.days, code):
                 day = o.window_start.astimezone(CST).date().isoformat()
                 key = f"{code}|{day}"
-                prev = repo.latest_funding(self.conn, fundflow.SOURCE_ID, key, o.metric_namespace, o.metric_name, o.methodology_version)
+                prev = repo.latest_funding(self.conn, source_id, key, o.metric_namespace, o.metric_name, o.methodology_version)
                 if prev is not None and prev["canonical_value"] == o.value:
                     s.add("funding_unchanged")
                     continue
@@ -714,11 +788,11 @@ class IntelligenceService:
                 missing = o.value is None
                 quality = "valid" if (not missing and final) else "partial"
                 fq = {"canonical_value": _fq("missing" if missing else "observed", raw_id, reason="vendor_value_absent" if missing else None,
-                                             source_id=fundflow.SOURCE_ID, raw_unit=o.unit, precision_note=None if final else "vendor day bar fetched before 16:00 CST: accumulation may be incomplete"),
+                                             source_id=source_id, raw_unit=o.unit, precision_note=None if final else "vendor day bar fetched before 16:00 CST: accumulation may be incomplete"),
                       "methodology": _fq("observed", raw_id, precision_note="provider-computed order-size classification; thresholds undisclosed; never additive across providers"),
                       "observation_window": _fq("derived", raw_id, "calculation", precision_note="trade date calendar day (vendor does not state session scope)")}
                 created = repo.insert_funding(
-                    self.conn, source_id=fundflow.SOURCE_ID, raw_object_id=raw_id, record_key=key, revision=revision, instrument_id=iid, namespace=o.metric_namespace,
+                    self.conn, source_id=source_id, raw_object_id=raw_id, record_key=key, revision=revision, instrument_id=iid, namespace=o.metric_namespace,
                     name=o.metric_name, methodology_id=o.methodology_id, methodology_version=o.methodology_version, measurement_class=o.measurement_class,
                     side_convention=o.side_convention, basis=o.trade_or_order_basis, session_scope="vendor_day_bar_scope_unspecified", direction=o.market_direction,
                     window_start=o.window_start, window_end=o.window_end, raw_value=None if missing else format(o.value, "f"), raw_unit=o.unit,

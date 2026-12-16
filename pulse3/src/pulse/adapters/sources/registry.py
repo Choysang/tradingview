@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 from pulse.domain.market.units import profile_hash
 
-from . import cninfo, legacy, legacy_calendar, legacy_recordings, native_ext, native_intraday, native_news, native_ref, sina, tencent, xinhua_news
+from . import cninfo, hithink_reg, legacy, legacy_calendar, legacy_recordings, native_ext, native_intraday, native_news, native_ref, sina, sina_news, tencent, xinhua_news
 
 CONTRACT_VERSION = "3.0.0"
 
@@ -46,6 +46,7 @@ class EndpointSpec:
 SOURCES = {
     "legacy_warehouse": ("Legacy parquet warehouse (read-only history)", "file://warehouse/live"),
     "sina": ("Sina Finance quotes", "https://finance.sina.com.cn"),
+    "sina_all_a_market": ("Sina Full-A 5500+ Market Breadth (Main/ChiNext/STAR/BSE)", "https://vip.stock.finance.sina.com.cn"),
     "tencent": ("Tencent Finance quotes", "https://gu.qq.com"),
     "cninfo_announcements": ("CNINFO listed-company announcements", "http://www.cninfo.com.cn"),
     legacy_recordings.SOURCE_ID: ("Legacy recorder files: intraday snapshots, guba, extended intraday (read-only import)", "file://pulse/data"),
@@ -83,6 +84,8 @@ _add(EndpointSpec("sina", "kline_daily", sina.SCHEMA_VERSION, sina.MAPPING_VERSI
                   sina.KLINE_DAILY_PROFILE, _p("kline scale=240", history="datalen up to ~1000"), True, "bars_raw_1d"))
 _add(EndpointSpec("sina", "kline_minute", sina.SCHEMA_VERSION, sina.MAPPING_VERSION, "CanonicalBar", "poll", 600, 60,
                   sina.KLINE_MINUTE_PROFILE, _p("kline scale=5/15/30/60", label="bar close time"), True, "bars_raw_5m"))
+_add(EndpointSpec("sina_all_a_market", "hs_a_breadth", "sina-moneycenter-v1", "map-v1", "CanonicalQuote", "poll", 600, 300,
+                  None, _p("Market_Center.getHQNodeData", scope="all_a_5500+"), True, "quotes_l1"))
 _add(EndpointSpec("tencent", "qt_quote", tencent.SCHEMA_VERSION, tencent.MAPPING_VERSION, "CanonicalQuote", "poll", 120, 5,
                   tencent.QT_PROFILE, _p("qt"), True, "quotes_l1"))
 _add(EndpointSpec("tencent", "kline_day", tencent.SCHEMA_VERSION, tencent.MAPPING_VERSION, "CanonicalBar", "poll", 86400, 3600,
@@ -111,8 +114,8 @@ _add(EndpointSpec(legacy_calendar.SOURCE_ID, legacy_calendar.ENDPOINT_ID, legacy
                   "batch", 7 * 86400, None, None, legacy_calendar.POLICY, True, None))
 
 
-# Step 2 native sources (cutover readiness) + Tier-1 Xinhua central financial wire:
-for _lane in (native_intraday, native_ext, native_news, native_ref, xinhua_news):
+# Step 2 native sources (cutover readiness) + Tier-1 Xinhua, live Sina 7x24 & official Tonghuashun (HiThink Fuyao):
+for _lane in (native_intraday, native_ext, native_news, native_ref, xinhua_news, sina_news, hithink_reg):
     _lane.register(_add, EndpointSpec, SOURCES)
 
 

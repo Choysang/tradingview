@@ -11,6 +11,7 @@ import { InstrumentName, WatchStar, stockHref } from '../../../components/Lists'
 import { EmptyState, ErrorState, Loading } from '../../../components/States';
 import { horizonByKey } from '../../../config';
 import { boardOps, type PctMissingReason, type WatchCardData } from './api';
+import { useLiveQuotesBatch } from '../live/api';
 import { fmtPct, fmtYi } from './fmt';
 import './board.css';
 
@@ -28,8 +29,24 @@ export function sparkPath(values: ReadonlyArray<string>, w = 120, h = 36): strin
   return nums.map((v, i) => `${i === 0 ? 'M' : 'L'}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
 }
 
-function Card({ c, releaseId, horizonKey, label }: { c: WatchCardData; releaseId: string; horizonKey: string; label: string }) {
-  const pct = c.pct_change == null ? null : Number(c.pct_change);
+function Card({
+  c,
+  livePrice,
+  livePct,
+  releaseId,
+  horizonKey,
+  label,
+}: {
+  c: WatchCardData;
+  livePrice?: string | null;
+  livePct?: string | null;
+  releaseId: string;
+  horizonKey: string;
+  label: string;
+}) {
+  const effPrice = livePrice ?? c.last_close;
+  const effPctStr = livePct ?? c.pct_change;
+  const pct = effPctStr == null ? null : Number(effPctStr);
   const tone = pct == null ? '' : pct > 0 ? 'bd-up' : pct < 0 ? 'bd-down' : '';
   const path = sparkPath(c.spark.map((p) => p.c));
   return (
@@ -39,8 +56,8 @@ function Card({ c, releaseId, horizonKey, label }: { c: WatchCardData; releaseId
         <WatchStar instrumentId={c.instrument_id} releaseId={releaseId} />
       </div>
       <div className="bd-card-price">
-        <b className={`mono ${tone}`}>{c.last_close ?? '—'}</b>
-        {pct != null ? <span className={`mono ${tone}`}>{fmtPct(c.pct_change)}</span> : <span className="muted small" title={c.pct_missing_reason ? MISSING_TEXT[c.pct_missing_reason] : undefined}>涨跌幅缺失</span>}
+        <b className={`mono ${tone}`}>{effPrice ?? '—'}</b>
+        {pct != null ? <span className={`mono ${tone}`}>{fmtPct(effPctStr)}</span> : <span className="muted small" title={c.pct_missing_reason ? MISSING_TEXT[c.pct_missing_reason] : undefined}>涨跌幅缺失</span>}
       </div>
       {path ? <svg className={`bd-spark ${tone}`} viewBox="0 0 120 36" preserveAspectRatio="none" role="img" aria-label="近期收盘价走势"><path d={path} fill="none" stroke="currentColor" strokeWidth="1.5" /></svg>
         : <div className="muted small">走势数据不足</div>}
@@ -48,7 +65,7 @@ function Card({ c, releaseId, horizonKey, label }: { c: WatchCardData; releaseId
         <span title="日线没有成交额字段，按 股数×收盘价 估算">成交额 {fmtYi(c.amount_estimate_cny)}<span className="muted">（估算）</span></span>
         {c.rank ? <span title={`${label}榜 ${c.rank.horizon_id}`}>第 <b className="mono">{c.rank.alpha_rank}</b> / {c.rank.total}</span> : <span className="muted">不在本期榜内</span>}
       </div>
-      {c.session && <div className="muted small">收盘日 {c.session}</div>}
+      <div className="muted small">{livePrice ? '已叠加实时盘中价' : (c.session ? `收盘日 ${c.session}` : '')}</div>
     </li>
   );
 }
@@ -62,17 +79,20 @@ export function WatchCards({ releaseId, ids, suggested = false }: { releaseId: s
     enabled: ids.length > 0,
     staleTime: 30_000,
   });
+  const liveQ = useLiveQuotesBatch([...ids]);
   if (ids.length === 0) return null;
   if (q.isLoading) return <Loading label="读取自选行情…" />;
   if (q.error || !q.data) return <ErrorState error={q.error ?? new Error('没有返回')} what="自选卡片" onRetry={() => void q.refetch()} />;
   const byId = new Map(q.data.data.cards.map((c) => [c.instrument_id, c]));
+  const liveById = new Map((liveQ.data?.data.items ?? []).map((x) => [x.instrument_id, x]));
   return (
     <>
-      <p className="muted small">行情取自当前发布版本的收盘日线{suggested ? '；自选为空，下面是本期排名前 8，点 ☆ 加入自选。' : '。'}</p>
+      <p className="muted small">已自动叠加实时盘中报价{suggested ? '；自选为空，下面是本期排名前 8，点 ☆ 加入自选。' : '。'}</p>
       <ul className="bd-cards" aria-label={suggested ? '本期排名前 8' : '自选行情卡片'}>
         {ids.map((id) => {
           const c = byId.get(id);
-          return c ? <Card key={id} c={c} releaseId={releaseId} horizonKey={h.key} label={h.label} /> : <li key={id} className="card bd-card muted small">没有返回这只股票的行情。</li>;
+          const lq = liveById.get(id);
+          return c ? <Card key={id} c={c} livePrice={lq?.price} livePct={lq?.pct_chg} releaseId={releaseId} horizonKey={h.key} label={h.label} /> : <li key={id} className="card bd-card muted small">没有返回这只股票的行情。</li>;
         })}
       </ul>
     </>

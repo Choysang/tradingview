@@ -48,7 +48,7 @@ def test_delete_tombstone_replay_conflict_owner_and_no_resurrection(make_api, co
     rv = lambda v: api.get("query-workspace-revision", object_kind="layout", object_id=lid, object_version=v)           # noqa: E731
     v2 = rv(2).json()["data"]
     assert v2["deleted"] is False and v2["body"]["body_contract_id"] == "pulse.workspace.layout"
-    old = api.c.get("/v1/x/c/artifact", params={"ref": v2["body"]["body_artifact"]["ref"]}, cookies=api._cookies()).json()["data"]["body"]
+    old = api.c.get("/v1/x/c/artifact", params={"ref": v2["body"]["body_artifact"]["ref"]}, headers=api.session_headers()).json()["data"]["body"]
     assert old["display_name"] == "布局2"
     assert rv(3).json()["data"] == {"body": None, "deleted": True}
     assert rv(1).status_code == 404                                                                                   # v1 was never sealed (no history before this feature): not faked
@@ -138,14 +138,14 @@ def test_export_is_async_pinned_to_inputs_and_png_carries_its_signature(make_api
     drain(conn)
     q = api.get("query-export-artifact", export_id=rc["resource_id"]).json()["data"]
     assert q["job"]["run_state"] == "succeeded" and q["artifact"]["contract_id"] == "pulse.ext_c.export_output"
-    out = api.c.get("/v1/x/c/artifact", params={"ref": q["artifact"]["ref"]}, cookies=api._cookies()).json()["data"]["body"]
+    out = api.c.get("/v1/x/c/artifact", params={"ref": q["artifact"]["ref"]}, headers=api.session_headers()).json()["data"]["body"]
     text = base64.b64decode(out["data_b64"]).decode("utf-8").splitlines()
     assert text[0] == "trade_date,instrument_id,close_price_raw" and len(text) == 11 and out["meta"]["adjustment"] == "raw"
     # png: fixed layout version + metadata in text chunks
     png = api.post("schedule-workspace-export", {**req, "format": "png", "workspace_objects": [{"object_id": str(lid), "version": 1, "content_hash": art}]}, key="e3").json()["data"]["receipt"]
     drain(conn)
     qa = api.get("query-export-artifact", export_id=png["resource_id"]).json()["data"]["artifact"]
-    raw = base64.b64decode(api.c.get("/v1/x/c/artifact", params={"ref": qa["ref"]}, cookies=api._cookies()).json()["data"]["body"]["data_b64"])
+    raw = base64.b64decode(api.c.get("/v1/x/c/artifact", params={"ref": qa["ref"]}, headers=api.session_headers()).json()["data"]["body"]["data_b64"])
     assert raw[:8] == b"\x89PNG\r\n\x1a\n" and b"Adjustment\x00raw" in raw and f"{lid}@1".encode() in raw and b"AsOf" in raw
     # a layout changed after scheduling does not alter the stored spec
     spec_ref = conn.execute("SELECT export_spec_artifact s FROM ops.export_request WHERE export_id=%s", (png["resource_id"],)).fetchone()["s"]
@@ -186,7 +186,7 @@ def test_run_registered_job_needs_ops_permission_exact_definition_and_parameters
             "scheduled_for": utc_z(datetime.now(UTC))}
     r = api.post("run-registered-job", body, key="j1")
     assert r.status_code == 403 and r.json()["error"]["code"] == "FORBIDDEN"                                          # ordinary user: no ops:run
-    assert api.c.get("/v1/x/c/job-definitions", cookies=api._cookies()).status_code == 403
+    assert api.c.get("/v1/x/c/job-definitions", headers=api.session_headers()).status_code == 403
     monkeypatch.setenv("PULSE_OPS_PRINCIPALS", str(principal))
     r = api.post("run-registered-job", body, key="j1")
     assert r.status_code == 202, r.text
@@ -204,7 +204,7 @@ def test_run_registered_job_needs_ops_permission_exact_definition_and_parameters
     # the worker runs it with the stored arguments; a stale epoch cannot commit
     done = ops_service.run_next(conn, job_id=d["job_id"])
     assert done["state"] == "succeeded" and "claims_read" in done["result"]
-    run = api.c.get(f"/v1/jobs/{rc['job_run_id']}", cookies=api._cookies()).json()["data"]
+    run = api.c.get(f"/v1/jobs/{rc['job_run_id']}", headers=api.session_headers()).json()["data"]
     assert run["run_state"] == "succeeded" and run["attempt_count"] == 1
     from pulse.adapters.postgres.jobs import PgJobStore
     from pulse.application.ports.errors import FencedOut

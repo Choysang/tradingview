@@ -82,7 +82,7 @@ def test_build_runs_through_the_queue_is_idempotent_and_every_guard_still_refuse
         pub = conn.execute("SELECT slot_key FROM decision.release_publication WHERE release_id=%s", (res["release_id"],)).fetchone()
         assert pub["slot_key"] == "main"
         assert ops_service.run_next(conn, job_id=uuid.UUID(d["job_id"])) is None                       # the replayed submission queued nothing new
-        assert api.c.get(f"/v1/jobs/{rc['job_run_id']}", cookies=api.cookies()).json()["data"]["run_state"] == "succeeded"
+        assert api.c.get(f"/v1/jobs/{rc['job_run_id']}", headers=api.session_headers()).json()["data"]["run_state"] == "succeeded"
 
         # 2. a new key with the same inputs is an idempotent replay of the published release (build_release's own behaviour)
         submit({"top_n": 5}, "build-2")
@@ -96,7 +96,7 @@ def test_build_runs_through_the_queue_is_idempotent_and_every_guard_still_refuse
         rc3 = submit({"top_n": 5}, "build-3")
         refused = run_one()
         assert refused["state"] == "failed" and "RawCoverageMissing" in refused["error"] and n_releases() == before + 1
-        run = api.c.get(f"/v1/jobs/{rc3['job_run_id']}", cookies=api.cookies()).json()["data"]
+        run = api.c.get(f"/v1/jobs/{rc3['job_run_id']}", headers=api.session_headers()).json()["data"]
         assert run["run_state"] == "failed" and run["error_code"] == "RawCoverageMissing"
         monkeypatch.setattr(RS, "MIN_RAW_COVERAGE", 0.5)
 

@@ -15,9 +15,13 @@ export default defineConfig(({ mode }) => {
       proxy: useMock ? undefined : { '/v1': { target, changeOrigin: true }, '/app-config.json': { target, changeOrigin: true } },
     },
     preview: { port: 4173, proxy: useMock ? undefined : { '/v1': { target, changeOrigin: true }, '/app-config.json': { target, changeOrigin: true } } },
-    build: { sourcemap: false, chunkSizeWarningLimit: 900 },
+    build: {
+      sourcemap: false,
+      chunkSizeWarningLimit: 500,
+    },
     test: {
       environment: 'jsdom',
+      pool: 'vmThreads',
       globals: true,
       setupFiles: ['./tests/setup.ts'],
       include: ['tests/**/*.test.{ts,tsx}'],

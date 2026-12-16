@@ -31,6 +31,8 @@ from datetime import date, datetime, time
 from decimal import ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal
 from typing import Any, Callable, Mapping, Sequence
 
+import numpy as np
+
 from pulse.domain.market_rules.costs import CostProfile, FeeRule
 
 D = Decimal
@@ -232,6 +234,30 @@ def compute_perturbation_fidelity(
     return _pearson_floats(r1, r2)
 
 
+def _average_ranks_np(arr: np.ndarray) -> np.ndarray:
+    """Tie-aware 1-based average ranks in NumPy (equivalent to _average_ranks)."""
+    n = arr.size
+    order = np.argsort(arr, kind="mergesort")
+    sorted_vals = arr[order]
+    ranks = np.empty(n, dtype=np.float64)
+    # Fast path when all values are strictly distinct (the common continuous-score case)
+    if n <= 1 or np.all(sorted_vals[1:] != sorted_vals[:-1]):
+        ranks[order] = np.arange(1.0, n + 1.0, dtype=np.float64)
+        return ranks
+    # Tie-aware grouping
+    diff = np.empty(n + 1, dtype=bool)
+    diff[0] = True
+    diff[1:-1] = sorted_vals[1:] != sorted_vals[:-1]
+    diff[-1] = True
+    starts = np.flatnonzero(diff)
+    avg_vals = np.empty(n, dtype=np.float64)
+    for k in range(len(starts) - 1):
+        lo, hi = int(starts[k]), int(starts[k + 1])
+        avg_vals[lo:hi] = 0.5 * (lo + hi + 1)
+    ranks[order] = avg_vals
+    return ranks
+
+
 def compute_cross_sectional_rank_corr(
     signals_a: Mapping[date, Mapping[str, float]],
     signals_b: Mapping[date, Mapping[str, float]],
@@ -242,26 +268,193 @@ def compute_cross_sectional_rank_corr(
     raw ranks are first normalized by that day's valid count ``rank / N_t`` before
     pooling across dates, preventing spurious correlation from changing universe sizes.
     """
-    common_days = sorted(d for d in signals_a if d in signals_b)
-    pooled_a: list[float] = []
-    pooled_b: list[float] = []
-    for d in common_days:
-        sa, sb = signals_a[d], signals_b[d]
-        common = sorted(
-            iid for iid in sa
-            if iid in sb and math.isfinite(sa[iid]) and math.isfinite(sb[iid])
-        )
-        n = len(common)
+    if len(signals_a) > len(signals_b):
+        signals_a, signals_b = signals_b, signals_a
+    sx = sy = sxx = syy = sxy = 0.0
+    total_n = 0
+    isfinite = math.isfinite
+    for d, sa in signals_a.items():
+        sb = signals_b.get(d)
+        if not sb:
+            continue
+        if len(sa) <= len(sb):
+            vals_a = []
+            vals_b = []
+            for iid, va in sa.items():
+                if va is None:
+                    continue
+                vb = sb.get(iid)
+                if vb is not None and isfinite(va) and isfinite(vb):
+                    vals_a.append(va)
+                    vals_b.append(vb)
+        else:
+            vals_a = []
+            vals_b = []
+            for iid, vb in sb.items():
+                if vb is None:
+                    continue
+                va = sa.get(iid)
+                if va is not None and isfinite(va) and isfinite(vb):
+                    vals_a.append(va)
+                    vals_b.append(vb)
+        n = len(vals_a)
         if n < 3:
             continue
-        ra = _average_ranks([float(sa[iid]) for iid in common])
-        rb = _average_ranks([float(sb[iid]) for iid in common])
-        for x, y in zip(ra, rb):
-            pooled_a.append(x / n)
-            pooled_b.append(y / n)
-    if len(pooled_a) < 6:
+        ra = _average_ranks_np(np.asarray(vals_a, dtype=np.float64)) / n
+        rb = _average_ranks_np(np.asarray(vals_b, dtype=np.float64)) / n
+        sx += float(ra.sum())
+        sy += float(rb.sum())
+        sxx += float(np.dot(ra, ra))
+        syy += float(np.dot(rb, rb))
+        sxy += float(np.dot(ra, rb))
+        total_n += n
+    if total_n < 6:
         return None
-    return _pearson_floats(pooled_a, pooled_b)
+    mx = sx / total_n
+    my = sy / total_n
+    vx = sxx - total_n * mx * mx
+    vy = syy - total_n * my * my
+    if vx <= 1e-12 or vy <= 1e-12:
+        return 0.0
+    cov = sxy - total_n * mx * my
+    return max(-1.0, min(1.0, cov / math.sqrt(vx * vy)))
+
+
+def compute_pairwise_rank_corr_matrix(
+    signal_history: Mapping[str, Mapping[date, Mapping[str, float]]],
+    codes: Sequence[str],
+) -> dict[str, dict[str, float]]:
+    """Vectorized all-pairs cross-sectional percentile rank correlation across ``codes``.
+
+    Precomputes per-day percentile rank vectors ONCE per strategy when strategies share a day's
+    universe, falling back to exact pairwise ``compute_cross_sectional_rank_corr`` only for
+    pairs whose per-day instrument sets differ.
+    """
+    m = len(codes)
+    pairwise: dict[str, dict[str, float]] = {c: {c: 1.0} for c in codes}
+    if m < 2:
+        return pairwise
+
+    # Group per-strategy per-day valid instrument sets and check for identical-universe fast path
+    all_days = sorted({d for c in codes for d in signal_history.get(c, {})})
+    if not all_days:
+        return pairwise
+
+    # Build day-level instrument key lists and detect whether each (code, day) covers the day's full universe
+    sx = np.zeros((m, m), dtype=np.float64)
+    sy = np.zeros((m, m), dtype=np.float64)
+    sxx = np.zeros((m, m), dtype=np.float64)
+    syy = np.zeros((m, m), dtype=np.float64)
+    sxy = np.zeros((m, m), dtype=np.float64)
+    cnt = np.zeros((m, m), dtype=np.int64)
+    exact_fallback_pairs: set[tuple[int, int]] = set()
+    isfinite = math.isfinite
+
+    for d in all_days:
+        # Fast path: collect raw dicts without copying unless non-finite entries appear
+        raw_present: list[tuple[int, Mapping[str, float]]] = []
+        for idx, c in enumerate(codes):
+            sd = signal_history.get(c, {}).get(d)
+            if sd and len(sd) >= 3:
+                raw_present.append((idx, sd))
+        if len(raw_present) < 2:
+            continue
+
+        # Check fast identical-key-set path (C dict_keys equality, zero frozenset/dict allocation!)
+        first_keys = raw_present[0][1].keys()
+        if all(sd.keys() == first_keys for _, sd in raw_present[1:]):
+            keys_list = list(first_keys)
+            n = len(keys_list)
+            k_pres = len(raw_present)
+            V = np.empty((k_pres, n), dtype=np.float64)
+            idxs = [p[0] for p in raw_present]
+            try:
+                for row_i, (_, sd) in enumerate(raw_present):
+                    V[row_i] = np.fromiter((sd[k] for k in keys_list), dtype=np.float64, count=n)
+                all_finite = bool(np.isfinite(V).all())
+            except (TypeError, ValueError):
+                all_finite = False
+            if all_finite:
+                R = np.empty((k_pres, n), dtype=np.float64)
+                inv_n = 1.0 / n
+                for row_i in range(k_pres):
+                    R[row_i] = _average_ranks_np(V[row_i]) * inv_n
+                r_sum = R.sum(axis=1)
+                r_sq = np.einsum("ij,ij->i", R, R)
+                dot_mat = R @ R.T
+                idx_arr = np.asarray(idxs, dtype=np.intp)
+                ix = np.ix_(idx_arr, idx_arr)
+                sx[ix] += r_sum[:, None]
+                sy[ix] += r_sum[None, :]
+                sxx[ix] += r_sq[:, None]
+                syy[ix] += r_sq[None, :]
+                sxy[ix] += dot_mat
+                cnt[ix] += n
+                continue
+
+        # General path: differing universes or non-finite values
+        present: list[tuple[int, dict[str, float]]] = []
+        for idx, sd in raw_present:
+            clean = {k: float(v) for k, v in sd.items() if v is not None and isfinite(v)}
+            if len(clean) >= 3:
+                present.append((idx, clean))
+        if len(present) < 2:
+            continue
+        by_keys: dict[frozenset[str], list[tuple[int, dict[str, float]]]] = {}
+        for item in present:
+            by_keys.setdefault(frozenset(item[1].keys()), []).append(item)
+        group_lists = list(by_keys.values())
+        for g in group_lists:
+            if len(g) >= 2:
+                keys_list = list(g[0][1].keys())
+                n = len(keys_list)
+                R = np.empty((len(g), n), dtype=np.float64)
+                idxs = [p[0] for p in g]
+                for row_i, (_, clean) in enumerate(g):
+                    arr = np.fromiter((clean[k] for k in keys_list), dtype=np.float64, count=n)
+                    R[row_i] = _average_ranks_np(arr) / n
+                r_sum = R.sum(axis=1)
+                r_sq = np.einsum("ij,ij->i", R, R)
+                dot_mat = R @ R.T
+                idx_arr = np.asarray(idxs, dtype=np.intp)
+                ix = np.ix_(idx_arr, idx_arr)
+                sx[ix] += r_sum[:, None]
+                sy[ix] += r_sum[None, :]
+                sxx[ix] += r_sq[:, None]
+                syy[ix] += r_sq[None, :]
+                sxy[ix] += dot_mat
+                cnt[ix] += n
+        for g1_i in range(len(group_lists)):
+            for g2_i in range(g1_i + 1, len(group_lists)):
+                for i1, _ in group_lists[g1_i]:
+                    for i2, _ in group_lists[g2_i]:
+                        a, b = (i1, i2) if i1 < i2 else (i2, i1)
+                        exact_fallback_pairs.add((a, b))
+
+    for i in range(m):
+        c1 = codes[i]
+        for j in range(i + 1, m):
+            c2 = codes[j]
+            if (i, j) in exact_fallback_pairs:
+                rho = compute_cross_sectional_rank_corr(signal_history[c1], signal_history[c2])
+            else:
+                n_tot = int(cnt[i, j])
+                if n_tot < 6:
+                    rho = None
+                else:
+                    mx = float(sx[i, j]) / n_tot
+                    my = float(sy[i, j]) / n_tot
+                    vx = float(sxx[i, j]) - n_tot * mx * mx
+                    vy = float(syy[i, j]) - n_tot * my * my
+                    if vx <= 1e-12 or vy <= 1e-12:
+                        rho = 0.0
+                    else:
+                        rho = max(-1.0, min(1.0, (float(sxy[i, j]) - n_tot * mx * my) / math.sqrt(vx * vy)))
+            if rho is not None:
+                r_val = round(rho, 4)
+                pairwise[c1][c2] = r_val
+                pairwise[c2][c1] = r_val
+    return pairwise
 
 
 def metatrader_worst_case_cvar(
@@ -509,6 +702,7 @@ class UnifiedBacktestEngine:
         cost_stress_mult: int | Decimal | None = None,
         sealed_limit_fill_prob: Decimal | float | None = None,
         min_close_price: Decimal | None = None,
+        prepared_panel: tuple[list[date], dict[tuple[str, date], _PreparedBar], dict[date, list[tuple[str, _PreparedBar]]]] | None = None,
     ) -> UnifiedBacktestReport:
         base = self.default_config
         cfg = UnifiedBacktestConfig(
@@ -520,7 +714,7 @@ class UnifiedBacktestEngine:
             sealed_limit_fill_prob=sealed_limit_fill_prob if sealed_limit_fill_prob is not None else base.sealed_limit_fill_prob,
             min_close_price=_to_dec(min_close_price if min_close_price is not None else base.min_close_price),
         )
-        sessions, bar_map, by_day = _prepare_panel(panel)
+        sessions, bar_map, by_day = prepared_panel if prepared_panel is not None else _prepare_panel(panel)
         return self._simulate(sessions, bar_map, by_day, daily_signals, cfg, compute_variants=True)
 
     def _simulate(

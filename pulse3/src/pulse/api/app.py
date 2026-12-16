@@ -7,6 +7,8 @@ ledger logic lives here (FINAL_SYSTEM_SPEC §2, §11).
 from __future__ import annotations
 
 import logging
+import os
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -22,6 +24,26 @@ log = logging.getLogger("pulse.api")
 WEB_DIST = Path(__file__).resolve().parents[3] / "apps" / "web" / "dist"
 
 
+def _warm_hot_caches_background() -> None:
+    """Warm board, ETF 20d baseline, Nexus Hub & Quant Radar in background so first user request is <300ms."""
+    try:
+        from pulse import config
+        from pulse.adapters.lake import LakeStore
+        from pulse.application import live_screener_service as LS
+        from pulse.application import nexus_service as N
+
+        lake = LakeStore(config.load().lake_root)
+        with deps.pool().connection() as conn:
+            board = LS.load_latest_board(conn, lake)
+            ext = LS.load_latest_ext_quotes(conn, lake)
+            LS.get_etf_hardware_pulse(conn, lake, board=board, ext_snap=ext)
+            N.get_hub_overview(conn, horizon_track="composite", limit=60)
+            LS.get_quant_contagion_radar(conn, lake)
+        log.info("background API hot-cache warm-up completed")
+    except Exception:
+        log.warning("background API hot-cache warm-up skipped", exc_info=True)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     from pulse.application.bootstrap import seed_jobs, seed_registry
@@ -29,6 +51,8 @@ async def lifespan(_: FastAPI):
     with deps.pool().connection() as conn:
         seed_registry(conn)
         seed_jobs(conn)
+    if not os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("PULSE_SKIP_WARMUP") != "1":
+        threading.Thread(target=_warm_hot_caches_background, name="pulse-api-warmup", daemon=True).start()
     yield
     deps.close_pool()
 
@@ -53,9 +77,10 @@ def create_app() -> FastAPI:
                "message": e.get("msg", "invalid")} for e in exc.errors()]
         return error_response(ApiError(400, "BAD_REQUEST", "请求参数无效", field_errors=fe))
 
-    from pulse.api import routes_user
+    from pulse.api import routes_site_admin, routes_user
 
     app.include_router(routes_user.router)
+    app.include_router(routes_site_admin.router)
     for name in ("routes_market", "routes_account", "routes_decision", "routes_ops", "routes_research",
                  "routes_ext_a", "routes_ext_b", "routes_ext_c"):
         try:
@@ -98,7 +123,11 @@ def create_app() -> FastAPI:
             target = WEB_DIST / path
             if path and target.is_file() and WEB_DIST in target.resolve().parents:
                 return FileResponse(target)
-            return FileResponse(WEB_DIST / "index.html")
+            # Never let browsers pin a stale SPA index.html across deployments (content-hashed /assets/* stay cacheable).
+            return FileResponse(
+                WEB_DIST / "index.html",
+                headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache"},
+            )
 
     return app
 

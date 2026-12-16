@@ -100,7 +100,7 @@ def _resolve_ref(ref: str, own: dict[str, Any]) -> dict[str, Any] | None:
     elif base == contracts.V3_ID:
         doc = contracts.v3_schema()
     elif base == contracts.EXT_ID:
-        doc = contracts._load("extension.schema.json")
+        doc = contracts.schema(contracts.EXT_ID)
     else:
         return None
     node: Any = doc
@@ -127,7 +127,7 @@ def _inline(node: Any, own: dict[str, Any], seen: tuple[str, ...] = (), depth: i
 
 
 def _ext_input(op_id: str) -> dict[str, Any] | None:
-    doc = contracts._load("extension.schema.json")
+    doc = contracts.schema(contracts.EXT_ID)
     request = doc["$defs"].get(f"{op_id}Request")
     if request is None:
         return None

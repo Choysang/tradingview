@@ -28,6 +28,7 @@ from typing import Any, Mapping, Sequence
 
 import httpx
 
+from pulse.adapters.models import call_ledger, llm_router
 from pulse.adapters.models.model_guard import ModelNotAllowed, require_allowed
 from pulse.adapters.models.responses_client import (
     CallFailed,
@@ -279,7 +280,7 @@ def _is_switch_active(switch_path: str | Path | None, env: Mapping[str, str]) ->
 def _check_and_reserve_ledger(
     ledger_path: str | Path | None,
     *,
-    day_str: str,
+    day_str: str | None,
     symbol: str,
     model: str,
     daily_cap: int,
@@ -288,37 +289,22 @@ def _check_and_reserve_ledger(
     """Enforce pre-send call ledger cap (``paid-api-limit-ledger-before-send``)."""
     raw = str(ledger_path) if ledger_path else (env.get(ENV_LLM_LEDGER) or "").strip()
     if not raw:
-        return True, 0
-    lp = Path(raw)
-    existing_today = 0
-    if lp.is_file():
-        try:
-            for line in lp.read_text(encoding="utf-8").splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    row = json.loads(line)
-                    if row.get("day") == day_str:
-                        existing_today += 1
-                except ValueError:
-                    continue
-        except OSError:
-            return False, existing_today
-    if existing_today >= daily_cap:
-        return False, existing_today
-    try:
-        lp.parent.mkdir(parents=True, exist_ok=True)
-        with lp.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({
-                "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                "day": day_str,
-                "symbol": symbol,
-                "model": model,
-                "status": "PRE_SEND_RESERVED",
-            }, ensure_ascii=False) + "\n")
-    except OSError:
-        return False, existing_today
-    return True, existing_today + 1
+        raise call_ledger.LedgerError("missing PULSE_NEXUS_LLM_LEDGER")
+    path = Path(raw)
+    with call_ledger.locked(path):
+        now = datetime.now(timezone.utc)
+        day_str = day_str or now.date().isoformat()
+        used = call_ledger.count(path, day_str, day_field="day")
+        if used >= daily_cap:
+            return False, used
+        call_ledger.append_locked(path, {
+            "ts": now.isoformat().replace("+00:00", "Z"),
+            "day": day_str,
+            "symbol": symbol,
+            "model": model,
+            "status": "PRE_SEND_RESERVED",
+        })
+        return True, used + 1
 
 
 def _deterministic_fallback_summary(
@@ -357,9 +343,9 @@ def synthesize_realtime_llm_view(
     display_name: str = "",
     verified_clusters: Sequence[Mapping[str, Any]],
     deterministic_adjustment: Mapping[str, Any],
-    model: str = DEFAULT_MODEL,
-    effort: str = "medium",
-    max_output_tokens: int = 800,
+    model: str | None = None,
+    effort: str | None = None,
+    max_output_tokens: int | None = None,
     switch_path: str | Path | None = None,
     key_path: str | Path | None = None,
     ledger_path: str | Path | None = None,
@@ -367,18 +353,24 @@ def synthesize_realtime_llm_view(
     env: Mapping[str, str] | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> dict[str, Any]:
-    """Controlled ``gpt-6-luna`` qualitative synthesis over verified news clusters.
+    """Controlled LLM (``gpt-6-luna`` / ``gemini-4-neon``) qualitative synthesis over verified news clusters.
 
     Always leaves ``action_directive`` and ``tilt_bps`` governed exclusively by
     ``deterministic_adjustment``. Offline or disabled states return ``llm_model_used=None``
     with deterministic structured summary.
     """
     env_map = os.environ if env is None else env
+    eff_model = llm_router.resolve_default_model(
+        explicit=model,
+        env_var="PULSE_NEXUS_LLM_MODEL",
+        fallback=DEFAULT_MODEL,
+        env=env_map,
+    )
     fallback = _deterministic_fallback_summary(symbol, verified_clusters, deterministic_adjustment)
 
     # 1. Strict model guard BEFORE any file/network I/O
     try:
-        require_allowed(model, env=env_map)
+        require_allowed(eff_model, env=env_map)
     except ModelNotAllowed as exc:
         return {
             "llm_model_used": None,
@@ -413,9 +405,13 @@ def synthesize_realtime_llm_view(
             "usage": {},
         }
 
-    # 3. Read OpenAI key safely (never logged/returned)
+    # 3. Read provider API key safely (never logged/returned)
     try:
-        api_key = read_key(path=key_path, env=env_map)
+        api_key = (
+            llm_router.read_key_for_model(eff_model, path=key_path, env=env_map)
+            if llm_router.is_gemini_model(eff_model)
+            else read_key(path=key_path, env=env_map)
+        )
     except KeyProblem as exc:
         return {
             "llm_model_used": None,
@@ -428,11 +424,22 @@ def synthesize_realtime_llm_view(
         }
 
     # 4. Pre-send call ledger cap check
-    cap = daily_call_cap if daily_call_cap is not None else int((env_map.get(ENV_LLM_DAILY_CAP) or DEFAULT_DAILY_CAP))
-    today_str = datetime.now(timezone.utc).date().isoformat()
-    ok_cap, used_today = _check_and_reserve_ledger(
-        ledger_path, day_str=today_str, symbol=symbol, model=model, daily_cap=cap, env=env_map,
-    )
+    try:
+        cap = daily_call_cap if daily_call_cap is not None else int(env_map.get(ENV_LLM_DAILY_CAP) or DEFAULT_DAILY_CAP)
+        ok_cap, used_today = _check_and_reserve_ledger(
+            ledger_path, day_str=None,
+            symbol=symbol, model=eff_model, daily_cap=cap, env=env_map,
+        )
+    except (call_ledger.LedgerError, ValueError):
+        return {
+            "llm_model_used": None,
+            "llm_status": "stopped_budget_unavailable",
+            "guard_message": "无法确认每日额度，请检查额度配置和调用账本。已停止外部调用并沿用规则结果。",
+            "effective_directive": deterministic_adjustment.get("action_directive"),
+            "effective_tilt_bps": deterministic_adjustment.get("tilt_bps"),
+            "summary": fallback,
+            "usage": {},
+        }
     if not ok_cap:
         return {
             "llm_model_used": None,
@@ -459,15 +466,23 @@ def synthesize_realtime_llm_view(
         "已去重跨源事件簇原文标题列表:\n" + "\n".join(news_lines)
     )
 
+    eff_effort = effort if effort is not None else llm_router.default_effort_for_model(eff_model, openai_effort="medium", env=env_map)
+    eff_max_tokens = max_output_tokens if max_output_tokens is not None else (8192 if llm_router.is_gemini_model(eff_model) else 800)
+
     try:
-        client = ResponsesClient(api_key, transport=transport)
-        reply = client.ask(
-            prompt,
-            model=model,
-            effort=effort,
-            system=_LLM_SYSTEM,
-            max_output_tokens=max_output_tokens,
+        client_cm = (
+            llm_router.open_client_for_model(eff_model, api_key, transport=transport, env=env_map)
+            if llm_router.is_gemini_model(eff_model)
+            else ResponsesClient(api_key, transport=transport)
         )
+        with client_cm as client:
+            reply = client.ask(
+                prompt,
+                model=eff_model,
+                effort=eff_effort,
+                system=_LLM_SYSTEM,
+                max_output_tokens=eff_max_tokens,
+            )
     except CallStop as exc:
         return {
             "llm_model_used": None,
@@ -510,10 +525,10 @@ def synthesize_realtime_llm_view(
         pass
 
     return {
-        "llm_model_used": model,
+        "llm_model_used": eff_model,
         "llm_status": "ok",
         "response_id": reply.response_id,
-        "guard_message": "已完成gpt-6-luna受控结构化多空研判（所有数值倾斜与风控红线仍由确定性代码锁定）。",
+        "guard_message": f"已完成{eff_model}受控结构化多空研判（所有数值倾斜与风控红线仍由确定性代码锁定）。",
         "effective_directive": deterministic_adjustment.get("action_directive"),
         "effective_tilt_bps": deterministic_adjustment.get("tilt_bps"),
         "summary": parsed_summary,
@@ -539,7 +554,7 @@ def build_realtime_news_strategy_adjustment(
     amihud_illiquidity: float | None = None,
     avg_daily_turnover_cny: float | None = None,
     has_negative_official_notice: bool = False,
-    model: str = DEFAULT_MODEL,
+    model: str | None = None,
     switch_path: str | Path | None = None,
     key_path: str | Path | None = None,
     ledger_path: str | Path | None = None,

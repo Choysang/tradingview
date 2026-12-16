@@ -188,8 +188,8 @@ def test_readmodels_orders_performance_and_not_ready_then_built(make_api, conn, 
     stranger = uuid.uuid4()
     api2 = make_api(principal, stranger).as_(stranger)
     assert api2.get("query-account-performance", **q_perf).status_code == 404
-    assert api2.c.get("/v1/x/c/artifact", params={"ref": perf["artifact"]["ref"]}, cookies=api2._cookies()).status_code == 404
-    assert api.c.get("/v1/x/c/artifact", params={"ref": perf["artifact"]["ref"]}, cookies=api._cookies()).status_code == 200
+    assert api2.c.get("/v1/x/c/artifact", params={"ref": perf["artifact"]["ref"]}, headers=api2.session_headers()).status_code == 404
+    assert api.c.get("/v1/x/c/artifact", params={"ref": perf["artifact"]["ref"]}, headers=api.session_headers()).status_code == 200
 
 
 def test_opportunities_keep_all_denominators_and_inventory_shortfall(make_api, conn, principal):
@@ -209,7 +209,7 @@ def test_opportunities_keep_all_denominators_and_inventory_shortfall(make_api, c
                      " VALUES (%s,%s,%s,%s,'buy',%s,'s',%s,1000,%s,%s,%s)", (oid, i, acct, iid, art["ref"], state, filled, reason, datetime(2026, 10, 12, tzinfo=UTC)))
     r = api.get("query-opportunities", account_id=acct, as_of="2026-10-30T00:00:00Z", page={"limit": 10})
     assert r.status_code == 200, r.text
-    body = api.c.get("/v1/x/c/artifact", params={"ref": r.json()["data"]["opportunity_artifact"]["ref"]}, cookies=api._cookies()).json()["data"]["body"]
+    body = api.c.get("/v1/x/c/artifact", params={"ref": r.json()["data"]["opportunity_artifact"]["ref"]}, headers=api.session_headers()).json()["data"]["body"]
     assert body["opportunities"][0]["state"] == "unfilled" and body["opportunities"][0]["reason_code"] == "LIMIT_UP_OPEN"        # latest version, reason kept
     assert body["denominators"] == {"total": 1, "by_state": {"unfilled": 1}}
     inc = body["incremental_vs_hold"]
@@ -219,5 +219,5 @@ def test_opportunities_keep_all_denominators_and_inventory_shortfall(make_api, c
     assert make_api(principal, stranger).as_(stranger).get("query-opportunities", account_id=acct, as_of="2026-10-30T00:00:00Z", page={"limit": 10}).status_code == 404
     # as_of before the observation: nothing is known yet
     early = api.get("query-opportunities", account_id=acct, as_of="2026-10-01T00:00:00Z", page={"limit": 10}).json()["data"]["opportunity_artifact"]
-    eb = api.c.get("/v1/x/c/artifact", params={"ref": early["ref"]}, cookies=api._cookies()).json()["data"]["body"]
+    eb = api.c.get("/v1/x/c/artifact", params={"ref": early["ref"]}, headers=api.session_headers()).json()["data"]["body"]
     assert eb["opportunities"] == []

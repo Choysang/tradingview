@@ -38,7 +38,7 @@ from pulse import config, contracts
 from pulse.adapters.postgres import market_repo
 from pulse.adapters.postgres.instrument_repo import get_instrument_wire
 from pulse.adapters.postgres.release import PgAnalysisRelease
-from pulse.api.auth import principal
+from pulse.api.auth import PRIVATE_READ_HEADERS, require_account_read
 from pulse.api.deps import conn_dep
 from pulse.api.envelope import ApiError, meta, respond
 from pulse.application.ports.errors import NotFound
@@ -250,7 +250,14 @@ def _latest_quote(conn, instrument_id: UUID, policy: str, snapshot_id: UUID | No
     if policy != QUOTE_POLICY_VERSION:
         return None
     got = _quote_from_observation(conn, instrument_id, now)
-    return None if got is None else (*got, [])
+    if got is not None:
+        return (*got, [])
+    from pulse.adapters.lake import LakeStore
+    from pulse.application.live_screener_service import get_live_quote_record
+    try:
+        return get_live_quote_record(conn, LakeStore(config.load().lake_root), instrument_id, now)
+    except (OSError, ValueError):
+        return None
 
 
 @router.get("/stocks/{instrument_id}/quote")
@@ -283,7 +290,7 @@ def get_stock_workspace(instrument_id: UUID, release_id: UUID, view_kind: str, r
     if view_kind == "account_holding":
         if account_id is None:
             raise _bad_request("account_id", "required", "account_holding 视图需要 account_id")
-        principal(request)
+        require_account_read(request, conn, account_id)
         scopes = [str(account_id), f"account:{account_id}"]
     view = _public_release(conn, release_id)
     inst = _instrument(conn, instrument_id)
@@ -319,7 +326,8 @@ def get_stock_workspace(instrument_id: UUID, release_id: UUID, view_kind: str, r
     quality = "valid" if ready == len(feats) else "partial"
     return respond("getStockWorkspace", data, _release_meta(
         conn, view, quality_status=quality, warnings=warns, actionability_id=action_id,
-        coverage=_cov("workspace-features-v1", len(feats), ready)))
+        coverage=_cov("workspace-features-v1", len(feats), ready)),
+        headers=PRIVATE_READ_HEADERS if view_kind == "account_holding" else None)
 
 
 # ---- bars -------------------------------------------------------------------------------------------------------
@@ -761,4 +769,3 @@ def build_app_config(conn) -> dict:
 @config_router.get("/app-config.json", include_in_schema=False)
 def app_config(conn=Depends(conn_dep)):
     return JSONResponse(build_app_config(conn), headers={"Cache-Control": "no-store"})
-

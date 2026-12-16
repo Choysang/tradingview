@@ -114,9 +114,11 @@ def _request_parts(tool: agent_access.Tool, arguments: dict[str, Any]) -> tuple[
 
 
 async def _dispatch(request: Request, tool: agent_access.Tool, path: str, query: dict[str, str]) -> dict[str, Any]:
-    headers = {}
-    if request.headers.get("cookie"):
-        headers["cookie"] = request.headers["cookie"]            # the caller's own session decides what the route returns
+    headers: dict[str, str] = {}
+    for h in ("cookie", "x-forwarded-for", "forwarded", "x-forwarded-proto", "x-forwarded-host", "host"):
+        val = request.headers.get(h)
+        if val:
+            headers[h] = val            # preserve caller's proxy/session context so RBAC & principal isolation hold
     transport = httpx.ASGITransport(app=request.app, raise_app_exceptions=False)
     async with httpx.AsyncClient(transport=transport, base_url="http://pulse.internal", timeout=CALL_TIMEOUT_SECONDS) as client:
         response = await client.get(path, params=query, headers=headers)

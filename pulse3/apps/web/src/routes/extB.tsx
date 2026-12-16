@@ -1,8 +1,9 @@
-/** Extension pages owned by work group B (PEX cards). Each entry adds one route and one nav item. */
-import type { ReactElement } from 'react';
-import { LabPage } from '../pages/ext/b/LabPage';
-import { PlaybooksPage } from '../pages/ext/b/PlaybooksPage';
-import { ScreenPage } from '../pages/ext/b/ScreenPage';
+/** Extension pages owned by work group B (PEX cards). Lazy-loaded per route to keep 55kB catalog.json off initial load. */
+import { lazy, type ReactElement } from 'react';
+
+const LabPage = lazy(() => import('../pages/ext/b/LabPage').then((m) => ({ default: m.LabPage })));
+const PlaybooksPage = lazy(() => import('../pages/ext/b/PlaybooksPage').then((m) => ({ default: m.PlaybooksPage })));
+const ScreenPage = lazy(() => import('../pages/ext/b/ScreenPage').then((m) => ({ default: m.ScreenPage })));
 
 export interface ExtRoute {
   path: string;

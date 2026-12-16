@@ -4,9 +4,9 @@
  * generated core client does not know. Same error handling as the other extension clients: a non-2xx is an ApiError, network failure is status 0.
  * Money / ratios are decimal strings; a missing value is null WITH a reason (shown as 缺失 + the reason, never 0). The browser only draws what the server computed.
  */
-import { ApiError, newIdempotencyKey } from '../../../api/client';
-import type { Envelope, ErrorBody, ResponseMeta } from '../../../api/types';
-import { API_ORIGIN } from '../../../config';
+import { newIdempotencyKey } from '../../../api/client';
+import { extRequest } from '../../../api/extHttp';
+import type { Envelope } from '../../../api/types';
 
 export type Verdict = 'works' | 'mixed' | 'inconclusive' | 'fails';
 export const VERDICTS: Verdict[] = ['works', 'mixed', 'inconclusive', 'fails'];
@@ -66,28 +66,17 @@ export interface BatchRunList { items: BatchRunBrief[]; page: { next_cursor: str
 export interface BatchRequest { screen_run_id: string; playbook_id: string; top_n?: number; window_sessions?: number }
 export interface JobReceipt { job_run_id: string; resource_id: string; run_state: RunState; poll_operation_id: string }
 
-type ErrBody = { error?: ErrorBody; meta?: ResponseMeta } | null;
 const PREFIX = '/v1/x/bf/lab/';
 
-async function call<T>(method: 'GET' | 'POST', path: string, query: Record<string, string | number | undefined | null>, body?: unknown, key?: string, signal?: AbortSignal): Promise<Envelope<T>> {
-  const sp = new URLSearchParams();
-  for (const [k, v] of Object.entries(query)) if (v !== undefined && v !== null && v !== '') sp.append(k, String(v));
-  const qs = sp.toString();
-  const headers: Record<string, string> = { Accept: 'application/json' };
-  if (method === 'POST') { headers['Content-Type'] = 'application/json'; headers['Idempotency-Key'] = key ?? newIdempotencyKey(); }
-  let res: Response;
-  try {
-    res = await fetch(`${API_ORIGIN}${PREFIX}${path}${qs ? `?${qs}` : ''}`, { method, headers, credentials: 'same-origin', signal, body: method === 'POST' ? JSON.stringify(body ?? {}) : undefined });
-  } catch (e) {
-    if (e instanceof DOMException && e.name === 'AbortError') throw e;
-    throw new ApiError(0, null, '网络不可用或服务无响应');
-  }
-  let parsed: unknown = null;
-  try { parsed = await res.json(); } catch { parsed = null; }
-  if (!res.ok) throw new ApiError(res.status, typeof parsed === 'object' && parsed !== null ? (parsed as ErrBody) : null);
-  if (typeof parsed !== 'object' || parsed === null || !('data' in parsed)) throw new ApiError(res.status, null, '服务返回了无法识别的内容');
-  return parsed as Envelope<T>;
-}
+const call = <T>(method: 'GET' | 'POST', path: string, query: Record<string, string | number | undefined | null>, body?: unknown, key?: string, signal?: AbortSignal): Promise<Envelope<T>> =>
+  extRequest<T>(method, `${PREFIX}${path}`, {
+    query,
+    omitEmpty: true,
+    body: method === 'POST' ? (body ?? {}) : undefined,
+    idempotencyKey: method === 'POST' ? (key ?? newIdempotencyKey()) : undefined,
+    withIdempotency: method === 'POST',
+    signal,
+  });
 
 export const tearSheetQuery = (s: TearSheetSource): Record<string, string> => ('catalogId' in s ? { catalog_id: s.catalogId } : 'experimentId' in s ? { experiment_id: s.experimentId } : { book_key: s.bookKey });
 

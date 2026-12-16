@@ -4,13 +4,19 @@
  * Every number is an artifact of the pinned release (pulse.market_today); this page formats, it never recomputes.
  * The thermometer is a descriptive, uncalibrated gauge and says so.
  */
+import { useMutation } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
+import { ApiError } from '../../../api/client';
 import { Badge } from '../../../components/Badges';
 import { MetaStrip } from '../../../components/MetaStrip';
 import { ReleaseBar } from '../../../components/ReleaseBar';
 import { EmptyState, ErrorState, Loading, SectionTitle } from '../../../components/States';
+import { useToast } from '../../../components/Toast';
 import { useReleaseSelection } from '../../../hooks/useRelease';
 import { fmtInt } from '../../../lib/format';
+import { liveOps, useFullAMarketPulse } from '../../bf/live/api';
+import { QuantContagionPanel } from '../../bf/live/QuantContagionPanel';
+import type { AllAMarketPulseData } from '../../bf/live/types';
 import { SealClockCard } from '../../bf/live/SealClock';
 import { BearBanner } from '../../bf/fillm/BearBanner';
 import { CrowdPanel } from '../../bf/fillm/CrowdPanel';
@@ -164,10 +170,103 @@ function RegimeBanner({ r }: { r: Regime }) {
   );
 }
 
+function LiveAllAPulseCard({ pulse, onRefresh, refreshing }: { pulse: AllAMarketPulseData; onRefresh: (fullA: boolean) => void; refreshing: boolean }) {
+  const b = pulse.breadth;
+  const pctTone = (v: string | null) => {
+    const n = num(v);
+    if (n == null || Math.abs(n) < 0.005) return '';
+    return n > 0 ? 'up' : 'down';
+  };
+  return (
+    <section className="card" aria-label="全A实时大盘全景" style={{ borderLeft: '3px solid var(--accent, #2563eb)' }}>
+      <div className="ea-head" style={{ flexWrap: 'wrap', gap: 8 }}>
+        <h3>全A 实时大盘全景（沪深京 5,500+ 只）</h3>
+        <Badge tone={pulse.session_clock?.is_trading ? 'good' : 'neutral'}>{pulse.session_clock?.label ?? '实时快照'}</Badge>
+        <span className="muted small">行情时间：{(pulse.quote_at_cst ?? pulse.fetched_at_cst ?? '—').replace(' CST', '')}</span>
+        <span className="grow" />
+        <button className="btn btn-small btn-on" onClick={() => onRefresh(false)} disabled={refreshing}>
+          {refreshing ? '刷新中…' : '立即刷新实时行情'}
+        </button>
+        <button className="btn btn-small" onClick={() => onRefresh(true)} disabled={refreshing} title="在后台全量扫描沪深京 5,500+ 只股票并更新分板块广度（约60秒）">
+          刷新全A 5,500+广度
+        </button>
+      </div>
+
+      {pulse.indices.length > 0 && (
+        <div className="ea-tiles" style={{ marginTop: 8 }}>
+          {pulse.indices.map((ix) => (
+            <div key={ix.symbol} className="card ea-tile">
+              <div className="muted small">{ix.name} <span className="mono">{ix.code}</span></div>
+              <div className={`ea-tile-v mono ${pctTone(ix.pct_chg)}`}>{ix.price ?? '—'}</div>
+              <div className={`small mono ${pctTone(ix.pct_chg)}`}>
+                {ix.pct_chg ? `${ix.pct_chg}%` : '—'}{ix.amount_yi ? ` · ${ix.amount_yi}亿` : ''}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {b && (
+        <>
+          <div className="ea-tiles" style={{ marginTop: 10 }}>
+            <div className="card ea-tile"><div className="muted small">全A 活跃/挂牌</div><div className="ea-tile-v mono">{fmtInt(b.active_traded)} / {fmtInt(b.total_listed)}</div><div className="small muted">含主板/创业板/科创板/北交所</div></div>
+            <div className="card ea-tile"><div className="muted small">全A 上涨 / 下跌</div><div className="ea-tile-v mono"><span className="up">{fmtInt(b.up)}</span> / <span className="down">{fmtInt(b.down)}</span></div><div className="small muted">平盘 {fmtInt(b.flat)}</div></div>
+            <div className="card ea-tile"><div className="muted small">全A 涨停 / 跌停</div><div className="ea-tile-v mono"><span className="up">{fmtInt(b.limit_up)}</span> / <span className="down">{fmtInt(b.limit_down)}</span></div><div className="small muted">按板块10%/20%/30%/ST口径</div></div>
+            <div className="card ea-tile"><div className="muted small">全A 真实总成交额</div><div className="ea-tile-v mono">{Number(b.total_amount_yi) >= 10000 ? `${(Number(b.total_amount_yi) / 10000).toFixed(2)} 万亿` : `${b.total_amount_yi} 亿`}</div><div className="small muted">均涨 {b.avg_pct_chg ?? '—'}% · 中位 {b.median_pct_chg ?? '—'}%</div></div>
+          </div>
+
+          {pulse.boards.length > 0 && (
+            <div style={{ overflowX: 'auto', marginTop: 10 }}>
+              <table className="table">
+                <thead>
+                  <tr><th>板块</th><th className="num">活跃/总数</th><th className="num">上涨</th><th className="num">下跌</th><th className="num">涨停</th><th className="num">跌停</th><th className="num">成交额</th><th className="num">均涨跌</th></tr>
+                </thead>
+                <tbody>
+                  {pulse.boards.map((bd) => (
+                    <tr key={bd.board}>
+                      <td><b>{bd.label}</b></td>
+                      <td className="num mono">{fmtInt(bd.active)}/{fmtInt(bd.total)}</td>
+                      <td className="num mono up">{fmtInt(bd.up)}</td>
+                      <td className="num mono down">{fmtInt(bd.down)}</td>
+                      <td className="num mono up">{fmtInt(bd.limit_up)}</td>
+                      <td className="num mono down">{fmtInt(bd.limit_down)}</td>
+                      <td className="num mono">{bd.amount_yi} 亿</td>
+                      <td className={`num mono ${pctTone(bd.avg_pct_chg)}`}>{bd.avg_pct_chg ? `${bd.avg_pct_chg}%` : '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {pulse.histogram.length > 0 && (
+            <div style={{ marginTop: 10 }}>
+              <Bars bins={pulse.histogram} label="全A 5,500+ 涨跌幅分布" />
+            </div>
+          )}
+        </>
+      )}
+      {pulse.recommend_scope_note && <p className="muted small" style={{ marginTop: 8 }}>{pulse.recommend_scope_note}</p>}
+    </section>
+  );
+}
+
 export function MarketPage() {
+  const toast = useToast();
   const rel = useReleaseSelection();
   const rid = rel.effectiveReleaseId;
   const stream = useReleaseStream();
+  const pulseQ = useFullAMarketPulse(true);
+  const refreshPulse = useMutation({
+    mutationFn: (fullA: boolean) => liveOps.refreshQuotes(fullA),
+    onSuccess: (res, fullA) => {
+      toast.push('good', fullA
+        ? (res.data.full_a_refresh_started ? '已触发全A 5,500+ 广度后台刷新（约60秒后自动更新），6大指数已立即更新' : '全A广度正在冷却/更新中，6大指数已同步至最新')
+        : `6 大指数与核心行情已刷新至最新（${res.data.indices_count} 指数 + ${res.data.quotes_count} 只个股）`);
+      void pulseQ.refetch();
+    },
+    onError: (err) => toast.push('bad', err instanceof ApiError ? err.message : '实时行情刷新失败，请稍后重试'),
+  });
   const today = useMarketToday(rid);
   const data = today.data?.data;
   const th = usePanel<Thermometer>(data, 'thermometer');
@@ -182,8 +281,16 @@ export function MarketPage() {
   return (
     <div className="page ea-page">
       <ReleaseBar rel={rel} displayedReleaseId={today.data?.meta.release_id} />
-      <SectionTitle title="市场总览" hint="沪深主板当日日线统计。数字全部来自所选发布包里已固定的产物；页面只负责展示，不重算。"
+      <SectionTitle title="市场总览 · 全A实时大盘与盘后深度复盘" hint="顶部展示沪深京全A 5,500+ 只实时大盘全景与 6 大指数（盘中每 5 分钟自动更新、支持一键即时刷新）；下方为每日收盘后固化的主板连板天梯与题材共振分析。"
         right={<Badge tone={stream === 'open' ? 'good' : 'neutral'}>{STREAM_LABEL[stream]}</Badge>} />
+      {pulseQ.data?.data && (
+        <LiveAllAPulseCard
+          pulse={pulseQ.data.data}
+          onRefresh={(fullA) => refreshPulse.mutate(fullA)}
+          refreshing={refreshPulse.isPending || pulseQ.isFetching}
+        />
+      )}
+      <QuantContagionPanel />
       {!rid && <Loading />}
       {today.isLoading && <Loading />}
       {today.error && <ErrorState error={today.error} what="市场总览" onRetry={() => void today.refetch()} />}

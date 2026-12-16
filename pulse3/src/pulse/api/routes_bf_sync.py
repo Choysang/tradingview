@@ -16,18 +16,12 @@ from pulse.adapters.postgres.commands import PgCommandStore
 from pulse.api.auth import principal
 from pulse.api.deps import conn_dep
 from pulse.api.envelope import ApiError, meta, respond_backfill
+from pulse.api.request_validation import check_params, check_request
 from pulse.application import sync_job_service as S
 from pulse.application.ports.errors import Conflict
 
 router = APIRouter(prefix="/v1/x/bf/sync")
 SESSION = {"x-auth": "session"}
-
-
-def _only(request: Request, allowed: set[str]) -> None:
-    unknown = sorted(set(request.query_params) - allowed)
-    if unknown:
-        raise ApiError(400, "INVALID_CONTRACT", "未知参数: " + ", ".join(unknown),
-                       field_errors=[{"path": "/" + u, "code": "unknown_parameter", "message": "不在请求合同中"} for u in unknown])
 
 
 def _err(e: S.SyncError) -> ApiError:
@@ -41,11 +35,7 @@ def queue_job(request: Request, body: dict = Body(...), key: str = Header(..., a
         raise ApiError(400, "INVALID_CONTRACT", "body.idempotency_key 与 Idempotency-Key 不一致")
     req = {**body, "idempotency_key": key}
     sid = contracts.backfill_id(S.LANE)
-    try:
-        contracts.check("SyncJobRequest", req, sid)
-    except contracts.ContractViolation as e:
-        raise ApiError(400, "INVALID_CONTRACT", "请求不符合合同",
-                       field_errors=[{"path": x.split(":", 1)[0] or "/", "code": "invalid", "message": x.split(":", 1)[-1].strip()[:200]} for x in e.errors[:10]]) from e
+    check_request("SyncJobRequest", req, sid)
     now = S.utc_now()
     try:
         op = S.ensure_command_binding(conn)
@@ -61,7 +51,7 @@ def queue_job(request: Request, body: dict = Body(...), key: str = Header(..., a
 @router.get("/jobs", operation_id="syncListJobs", summary="Recent data-sync runs with parameters, start / end, exit status and summary", openapi_extra=SESSION)
 def list_jobs(request: Request, limit: int = 30, kind: str | None = None, conn=Depends(conn_dep)):
     pid = principal(request)
-    _only(request, {"limit", "kind"})
+    check_params(request, {"limit", "kind"})
     try:
         data = S.list_jobs(conn, pid, limit, kind)
     except S.SyncError as e:

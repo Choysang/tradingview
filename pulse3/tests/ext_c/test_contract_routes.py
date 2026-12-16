@@ -35,11 +35,11 @@ def test_queries_need_a_session_commands_need_a_key_and_bad_input_is_a_contract_
                 continue
             if method == "get":
                 assert api.c.get(path).status_code == 403, path                                 # no session at all
-                bad = api.c.get(path, params={"nope": "1"}, cookies=api._cookies())
+                bad = api.c.get(path, params={"nope": "1"}, headers=api.session_headers())
                 assert bad.status_code == 400 and bad.json()["error"]["code"] == "INVALID_CONTRACT", path
             else:
-                assert api.c.post(path, json={}, cookies=api._cookies()).status_code in (400, 422), path        # no Idempotency-Key
-                r = api.c.post(path, json={"junk": 1}, headers={"Idempotency-Key": "k"}, cookies=api._cookies())
+                assert api.c.post(path, json={}, headers=api.session_headers()).status_code in (400, 422), path        # no Idempotency-Key
+                r = api.c.post(path, json={"junk": 1}, headers={**api.session_headers(), "Idempotency-Key": "k"})
                 assert r.status_code == 400 and r.json()["error"]["code"] == "INVALID_CONTRACT", path
 
 

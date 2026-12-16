@@ -6,34 +6,29 @@ Tests marked ``pg`` are skipped when no server answers; they are never faked.
 """
 from __future__ import annotations
 
-import os
-import uuid
-
-import psycopg
 import pytest
 
-from pulse.adapters.postgres import migrate
-
-ADMIN = os.environ.get("PULSE_TEST_ADMIN_DSN", "postgresql://postgres@127.0.0.1:55432/postgres")
+import pg_fixture_util as PG
 
 
 def _admin_ok() -> bool:
-    try:
-        with psycopg.connect(ADMIN, connect_timeout=3):
-            return True
-    except Exception:
-        return False
+    return PG.admin_ok()
 
 
 @pytest.fixture(scope="session")
 def pg_dsn():
-    if not _admin_ok():
-        pytest.skip("PostgreSQL not reachable at PULSE_TEST_ADMIN_DSN")
-    name = f"pulse_test_{uuid.uuid4().hex[:10]}"
-    with psycopg.connect(ADMIN, autocommit=True) as c:
-        c.execute(f'create database "{name}"')
-    dsn = psycopg.conninfo.make_conninfo(ADMIN, dbname=name)
-    migrate.apply(dsn)
-    yield dsn
-    with psycopg.connect(ADMIN, autocommit=True) as c:
-        c.execute(f'drop database if exists "{name}" with (force)')
+    with PG.fresh_db("pulse_test") as dsn:
+        yield dsn
+
+
+@pytest.fixture
+def fresh_dsn(pg_dsn):
+    with PG.fresh_db("pulse_fresh") as dsn:
+        yield dsn
+
+
+@pytest.fixture
+def lake(tmp_path):
+    from pulse.adapters.lake import LakeStore
+
+    return LakeStore(tmp_path / "lake")

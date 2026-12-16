@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import threading
 import json
 import os
 import sqlite3
@@ -83,15 +84,33 @@ def _canonical(doc: object) -> bytes:
     return json.dumps(doc, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
+_LAKE_INIT_LOCK = threading.Lock()
+_INITIALIZED_LAKE_ROOTS: set[str] = set()
+
+
 class LakeStore:
     def __init__(self, root: Path | str, *, clock: Callable[[], float] = time.time):
         self.root = Path(root)
         self.clock = clock
-        for sub in ("objects", "raw", "manifests", "tmp"):
-            (self.root / sub).mkdir(parents=True, exist_ok=True)
         self._catalog_path = self.root / "catalog.sqlite3"
-        with self._tx():
-            pass
+        root_key = str(self.root.resolve())
+        needs_init = (
+            root_key not in _INITIALIZED_LAKE_ROOTS
+            or not self._catalog_path.exists()
+            or not (self.root / "tmp").exists()
+        )
+        if needs_init:
+            with _LAKE_INIT_LOCK:
+                if (
+                    root_key not in _INITIALIZED_LAKE_ROOTS
+                    or not self._catalog_path.exists()
+                    or not (self.root / "tmp").exists()
+                ):
+                    for sub in ("objects", "raw", "manifests", "tmp"):
+                        (self.root / sub).mkdir(parents=True, exist_ok=True)
+                    with self._tx():
+                        pass
+                    _INITIALIZED_LAKE_ROOTS.add(root_key)
 
     # -- catalog ---------------------------------------------------------------------------------
     @contextmanager
@@ -106,6 +125,17 @@ class LakeStore:
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _ro(self) -> Iterator[sqlite3.Connection]:
+        """Read-only SQLite connection avoiding BEGIN IMMEDIATE write-lock contention and never creating an empty DB."""
+        if not self._catalog_path.exists():
+            raise FileNotFoundError(self._catalog_path)
+        conn = sqlite3.connect(f"{self._catalog_path.resolve().as_uri()}?mode=ro", uri=True, timeout=60)
+        try:
+            yield conn
         finally:
             conn.close()
 
@@ -203,7 +233,7 @@ class LakeStore:
         rel = ref.rel_path if isinstance(ref, ObjectRef) else (ref["path"] if isinstance(ref, dict) else None)
         sha = ref.sha256 if isinstance(ref, ObjectRef) else (ref["sha256"] if isinstance(ref, dict) else ref)
         if rel is None:
-            with self._tx() as conn:
+            with self._ro() as conn:
                 row = conn.execute("SELECT rel_path FROM object WHERE sha256=?", (sha,)).fetchone()
             if row is None:
                 raise FileNotFoundError(sha)

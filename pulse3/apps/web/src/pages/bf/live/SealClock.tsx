@@ -6,7 +6,7 @@
 import { ApiError } from '../../../api/client';
 import { Badge } from '../../../components/Badges';
 import { EmptyState, ErrorState, Loading } from '../../../components/States';
-import { fmtInt } from '../../../lib/format';
+import { fmtInt, fmtWanYuan } from '../../../lib/format';
 import './bf-live.css';
 import { useSealClock, useSealFacts } from './api';
 import type { SealClockData, SealFact } from './types';
@@ -22,9 +22,7 @@ export function cstClock(z: string | null): string {
 }
 
 export function wanYuan(v: string | null): string {
-  if (v == null) return '—';
-  const n = Number(v);
-  return n >= 1e8 ? `${(n / 1e8).toFixed(2)} 亿` : `${(n / 1e4).toFixed(0)} 万`;
+  return fmtWanYuan(v, '—');
 }
 
 export function SealClockChart({ data }: { data: SealClockData }) {

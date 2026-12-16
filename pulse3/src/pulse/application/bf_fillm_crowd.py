@@ -20,6 +20,8 @@ Not covered: concept boards, seat track records (smart seats / one-day trips: no
 from __future__ import annotations
 
 import re
+import threading
+import time
 from datetime import date, timedelta
 from decimal import ROUND_HALF_EVEN, Decimal
 from typing import Any, Mapping
@@ -186,8 +188,36 @@ def institution_net(conn: psycopg.Connection, session: date | None, cutoff) -> d
             "notes": [f"{len(out)} stocks with institution rows; the {TOP_INSTITUTIONS} largest net buyers are listed"] if len(out) > TOP_INSTITUTIONS else []}
 
 
+_CROWD_LOCK = threading.Lock()
+_CROWD_CACHE: dict[tuple, tuple[float, dict]] = {}
+_CROWD_TTL = 120.0
+
+
+from pulse.domain.common import db_identity as _db_key
+
+
 def snapshot(conn: psycopg.Connection, lake: LakeStore, release: Mapping[str, Any], taxonomy_id: str | None = None, taxonomy_version: int | None = None) -> dict:
     run = sector_run(conn, release["release_id"], taxonomy_id, taxonomy_version)
+    seat_wm = conn.execute(
+        "SELECT count(*) AS n, max(available_at) AS mx FROM intelligence.seat_report WHERE available_at <= %s",
+        (release["decision_as_of"],),
+    ).fetchone()
+    ckey = (
+        _db_key(conn),
+        str(lake.root),
+        str(release["release_id"]),
+        str(release["decision_as_of"]),
+        taxonomy_id,
+        taxonomy_version,
+        str(run["membership_snapshot_id"]) if run else None,
+        int(seat_wm["n"]) if seat_wm else 0,
+        str(seat_wm["mx"]) if seat_wm else None,
+    )
+    now_m = time.monotonic()
+    with _CROWD_LOCK:
+        hit = _CROWD_CACHE.get(ckey)
+        if hit is not None and now_m - hit[0] <= _CROWD_TTL:
+            return hit[1]
     notes = ["industry membership is the snapshot known at the release; the same membership is applied to the earlier sessions of the spread"]
     if run is None:
         inds, spread, extra = [], [], ["the release has no sector overview (no membership snapshot): industry diffusion is not available"]
@@ -196,8 +226,13 @@ def snapshot(conn: psycopg.Connection, lake: LakeStore, release: Mapping[str, An
         inds, spread, extra = diffusion(conn, lake, release, run)
         tax, ver, snap = run["taxonomy_id"], run["taxonomy_version"], run["membership_snapshot_id"]
     session = spread[-1] if spread else MT.release_session_date(conn, lake, release["release_id"])
-    return {"release_id": release["release_id"], "session_date": session, "taxonomy_id": tax, "taxonomy_version": ver, "membership_snapshot_id": snap,
-            "method": f"{DIFFUSION_VERSION}: limit-ups, share of members up, strong followers (>= {FOLLOWER_PCT}% and not limit-up) per session; "
-                      f"leader = limit-up with the highest streak, then estimated amount (volume x close); industries with >= {MIN_LIMIT_UPS} limit-ups",
-            "sessions_in_spread": spread, "industries": inds, "institutions": institution_net(conn, session, release["decision_as_of"]),
-            "name_clusters": {"status": "unavailable", "reason": NAME_CLUSTER_REASON, "retire_recommended": True}, "notes": notes + extra}
+    res = {"release_id": release["release_id"], "session_date": session, "taxonomy_id": tax, "taxonomy_version": ver, "membership_snapshot_id": snap,
+           "method": f"{DIFFUSION_VERSION}: limit-ups, share of members up, strong followers (>= {FOLLOWER_PCT}% and not limit-up) per session; "
+                     f"leader = limit-up with the highest streak, then estimated amount (volume x close); industries with >= {MIN_LIMIT_UPS} limit-ups",
+           "sessions_in_spread": spread, "industries": inds, "institutions": institution_net(conn, session, release["decision_as_of"]),
+           "name_clusters": {"status": "unavailable", "reason": NAME_CLUSTER_REASON, "retire_recommended": True}, "notes": notes + extra}
+    with _CROWD_LOCK:
+        if len(_CROWD_CACHE) > 24:
+            _CROWD_CACHE.clear()
+        _CROWD_CACHE[ckey] = (now_m, res)
+    return res

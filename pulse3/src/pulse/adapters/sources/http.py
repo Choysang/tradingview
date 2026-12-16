@@ -18,6 +18,7 @@ Unset (the default) nothing changes. Not covered: proxies, cookies/credentials, 
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 import time
@@ -126,18 +127,23 @@ class Capture:
 class RateLimitedClient:
     def __init__(self, *, min_interval_seconds: float = 1.0, transport: httpx.BaseTransport | None = None,
                  timeout: float = 20.0, clock: Callable[[], float] = time.monotonic,
-                 sleep: Callable[[float], None] = time.sleep, now: Callable[[], datetime] | None = None):
-        if min_interval_seconds < 0:
-            raise ValueError("min_interval_seconds must be >= 0")
+                 sleep: Callable[[float], None] = time.sleep, now: Callable[[], datetime] | None = None,
+                 trust_env: bool = True):
+        if not math.isfinite(min_interval_seconds) or min_interval_seconds < 0:
+            raise ValueError("min_interval_seconds must be finite and >= 0")
         self.min_interval = min_interval_seconds
         self._client = httpx.Client(transport=transport, timeout=timeout, follow_redirects=False,
-                                    headers={"User-Agent": USER_AGENT})
+                                    trust_env=trust_env, headers={"User-Agent": USER_AGENT})
         self._clock, self._sleep = clock, sleep
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._last: float | None = None
         self.circuit_open = False
         self.block_reason: str | None = None
         self.requests_made = 0
+
+    def trip_circuit(self, reason: str) -> None:
+        """Open the circuit after an application-level rate-limit/block signal (e.g. code=4001 on HTTP 200)."""
+        self.circuit_open, self.block_reason = True, reason
 
     def reset(self) -> None:
         """Half-open: allow the next probe request (after the cooldown recorded in health)."""
@@ -146,8 +152,8 @@ class RateLimitedClient:
     def close(self) -> None:
         self._client.close()
 
-    def request(self, *, source_id: str, endpoint_id: str, request_key: str, url: str, method: str = "GET",
-                headers: dict | None = None, form: str | None = None) -> Capture:
+    def before_request(self, url: str) -> None:
+        """Share the circuit, pacing and request count with out-of-band file downloads."""
         if self.circuit_open:
             raise SourceBlocked(f"circuit_open:{self.block_reason}")
         if self._last is not None:
@@ -157,6 +163,10 @@ class RateLimitedClient:
         pace_host_across_processes(url, self.min_interval, self._sleep)
         self._last = self._clock()
         self.requests_made += 1
+
+    def request(self, *, source_id: str, endpoint_id: str, request_key: str, url: str, method: str = "GET",
+                headers: dict | None = None, form: str | None = None) -> Capture:
+        self.before_request(url)
         try:
             if method == "POST":
                 resp = self._client.post(url, headers=headers, content=(form or "").encode("utf-8"))

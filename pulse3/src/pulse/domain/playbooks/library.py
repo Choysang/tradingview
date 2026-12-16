@@ -228,11 +228,13 @@ def _boll_squeeze(v, p):
     def fn(i):
         if i < 121 or not ok(width[i - 1], up[i], v.close[i]):
             return None
+        if not ok(v.close[i], up[i]) or v.close[i] <= up[i]:
+            return None
         w = width[i - 120:i]
         if any(x is None for x in w):
             return None
         floor = sorted(w)[int(q * (len(w) - 1))]
-        return width[i - 1] <= floor and v.close[i] > up[i] and (v.close[i] / up[i] - 1) * 100
+        return width[i - 1] <= floor and (v.close[i] / up[i] - 1) * 100
     return v.scan(fn)
 
 
@@ -732,13 +734,13 @@ def _shadow_vol(v, i):
 def _macd_div(v, i):
     m = v.macd()
     dif, hist = m["macd"], m["hist"]
-    if i < 41 or not ok(dif[i], hist[i], hist[i - 1], v.close[i]):
+    if i < 41 or not ok(dif[i], hist[i], hist[i - 1], v.close[i]) or dif[i] >= 0 or hist[i] <= hist[i - 1]:
         return None
     cw, dw = v.close[i - 39:i - 9], dif[i - 39:i - 9]
     if any(x is None for x in cw) or any(x is None for x in dw):
         return None
     cmin, dmin = min(cw), min(dw)
-    return v.close[i] < cmin and dif[i] > dmin and dif[i] < 0 and hist[i] > hist[i - 1] and dmin != 0 and (dif[i] - dmin) / abs(dmin)
+    return v.close[i] < cmin and dif[i] > dmin and dmin != 0 and (dif[i] - dmin) / abs(dmin)
 
 
 def _macd_gold_below(v, i):

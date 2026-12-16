@@ -2,13 +2,18 @@
 # Order: legacy warehouse increment (old system keeps writing it; skipped once it is retired, see $retired) -> live raw daily + announcements ->
 # intelligence (news, claims, seats) -> analysis release. Each step logs and a failure stops the release build,
 # so no new READY release is built on incomplete inputs.
+# -SkipRawDownload: a catch-up rerun on the same day after the raw daily bars were already downloaded (for example after the research
+# bars were refreshed late); every other step runs as usual, and no second full pass of requests goes to Sina.
+param([switch]$SkipRawDownload)
 . C:\pulse3\pulse3_env.ps1
 Set-Location "$root\app"
 $py = "$root\app\.venv\Scripts\python.exe"
 $log = "$root\logs\daily_$(Get-Date -Format yyyy-MM-dd).log"
-function Step($name, [string[]]$argv) {
+function Step($name, [string[]]$argv, [int[]]$noopCodes = @()) {
     Add-Content $log "== $(Get-Date -Format s) $name"
     & $py @argv *>> $log
+    # Some workers exit 3 for "nothing to do" (E100 switch_off / nothing_due, forward catch-up already appended): logged as a no-op, not a failure.
+    if ($LASTEXITCODE -ne 0 -and $noopCodes -contains $LASTEXITCODE) { Add-Content $log "-- $name no-op (exit ${LASTEXITCODE}: nothing to do)"; return $true }
     if ($LASTEXITCODE -ne 0) { Add-Content $log "!! $name failed exit $LASTEXITCODE"; return $false }
     return $true
 }
@@ -38,14 +43,19 @@ if ($retired) {
 }
 # Raw (execution-grade) daily bars for the whole universe: ~3,200 Sina requests at 1 request/s (about an hour).
 # Without them the new research session has no raw closes and the build refuses (RawCoverageMissing).
-if ($ok) { $ok = Step 'live-daily-universe' @('-m', 'pulse.workers.ingest', 'live-daily', '--universe', '--source', 'sina', '--count', '10') }
+$rawExit = 0
+if ($SkipRawDownload) { Add-Content $log '-- live-daily-universe skipped (-SkipRawDownload): the raw bars of today were downloaded by an earlier run' }
+elseif ($ok) { $ok = Step 'live-daily-universe' @('-m', 'pulse.workers.ingest', 'live-daily', '--universe', '--source', 'sina', '--count', '10'); $rawExit = $LASTEXITCODE }
 if ($ok -and -not $cutover) { $null = Step 'intel-news' @('-m', 'pulse.workers.intel', 'news', '--source', 'both', '--pages', '2') }
 # Claims and seats do not need the raw bars: on 2026-11-25 a Sina reset (live-daily-universe exit 3) skipped the seats and broke the LHB comparison.
 if ($imported) { $null = Step 'intel-claims' @('-m', 'pulse.workers.intel', 'claims') }
 if ($imported) { $null = Step 'intel-seats' @('-m', 'pulse.workers.intel', 'seats', '--days', '2') }
-if ($ok) { $ok = Step 'analysis-daily' @('-m', 'pulse.workers.analysis', 'daily') }
-# A source timeout (exit 3) on 2026-11-20 skipped every later step: retry the build once after 10 minutes.
-if ($imported -and -not $ok -and $LASTEXITCODE -eq 3) { Start-Sleep -Seconds 600; $ok = Step 'analysis-daily-retry' @('-m', 'pulse.workers.analysis', 'daily') }
+$buildExit = 0
+if ($ok) { $ok = Step 'analysis-daily' @('-m', 'pulse.workers.analysis', 'daily'); $buildExit = $LASTEXITCODE }
+# A source timeout (exit 3) on 2026-11-20 skipped every later step: retry the build once after 10 minutes (the build itself refuses
+# when raw closes are missing). The exit codes are kept per step: the claims and seats steps run in between, so on 2026-11-26
+# $LASTEXITCODE was theirs (0), an unreachable Sina (live-daily-universe exit 3) skipped the retry and no release was built.
+if ($imported -and -not $ok -and 3 -in @($rawExit, $buildExit)) { Start-Sleep -Seconds 600; $ok = Step 'analysis-daily-retry' @('-m', 'pulse.workers.analysis', 'daily') }
 # M5-E04 forward record: settle the previous session and decide the next one from the release just published.
 if ($ok) { $null = Step 'forward-daily' @('-m', 'pulse.workers.forward', 'daily') }
 # Backfill #169: rank IC / top-decile excess of every published ranking whose horizon is now observed (gross, append-only; pending horizons stay pending).
@@ -74,7 +84,14 @@ if ($imported) { $null = Step 'fusion-daily' @('-m', 'pulse.workers.fusion', 'da
 $null = Step 'fillr-factor-series' @('-m', 'pulse.workers.fillr', 'enqueue-factor-series')
 # E100 live web-search LLM judgement with gpt-6-luna (paid, pre-registered; E092 is closed; caps and the 20-day stop are in the worker). Needs the fusion scores of today, so it runs after fusion-daily; asks nothing unless the switch file C:\pulse3\var\llm_live.enabled exists.
 $day = $cst.ToString('yyyy-MM-dd')   # the China-time trading day of this run ($cst above), as run_fwdlog.ps1 passes it
-if ($imported) { $null = Step 'llm-live-decide' @('-m', 'pulse.workers.llm_live', 'decide', '--experiment', 'E100', '--date', $day) }
+if ($imported) { $null = Step 'llm-live-decide' @('-m', 'pulse.workers.llm_live', 'decide', '--experiment', 'E100', '--date', $day) @(3) }
 # E100 outcomes: score the answers whose 5-day window has closed (append-only; nothing to do on most days).
-if ($imported) { $null = Step 'llm-live-track' @('-m', 'pulse.workers.llm_live', 'track', '--experiment', 'E100', '--today', $day) }
+if ($imported) { $null = Step 'llm-live-track' @('-m', 'pulse.workers.llm_live', 'track', '--experiment', 'E100', '--today', $day) @(3) }
+# Post-daily catchup of forward experiments that depend on today's raw bars, LHB seats, ext ETF snapshots and release (Pulse3ForwardLog at 16:45 ran before Pulse3Daily).
+if ($imported) { $null = Step 'fwdlog-catchup' @('-m', 'pulse.workers.fwdlog', 'run', '--date', $day) }
+if ($imported) { $null = Step 'batch7-forward-catchup' @('-m', 'pulse.workers.batch7', 'forward', '--date', $day) @(3) }
+if ($imported) { $null = Step 'batch8-forward-catchup' @('-m', 'pulse.workers.batch8', 'forward', '--date', $day) @(3) }
+if ($imported) { $null = Step 'e101-forward-catchup' @('-m', 'pulse.workers.e101', 'forward', '--date', $day) @(3) }
+# Prewarm Top-25 Nexus stock workbench caches & materialize 4-session sentiment pulses for the newly built release.
+if ($ok) { $null = Step 'nexus-prewarm' @('-m', 'pulse.workers.nexus', 'prewarm-cache', '--limit', '25') }
 Add-Content $log "== $(Get-Date -Format s) done ok=$ok"

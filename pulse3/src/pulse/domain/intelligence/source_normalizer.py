@@ -47,16 +47,16 @@ class SourceNormalizationSpec:
 
 CANONICAL_MATRIX: tuple[SourceNormalizationSpec, ...] = (
     SourceNormalizationSpec(
-        mapping_id="norm:xinhua:news",
-        source_id="xinhua_finance",
-        domain_kind="news",
-        authority_tier="tier1_official",
-        fallback_group="news_authority",
-        raw_fields=("contentId", "title", "summary", "publishTime", "publishUrl"),
-        canonical_fields=("item_id", "headline", "body_text", "published_at_utc", "source_url"),
-        missing_sentinels=("", "null", "None"),
-        missing_policy="reject row if title empty; optional url/summary -> None; skip seen cursor without break",
-        unit_guard_policy="Asia/Shanghai timestamp -> UTC timestamptz; regex 6-digit A-share symbol check",
+        mapping_id="norm:sina:all_a_market",
+        source_id="sina_all_a_market",
+        domain_kind="quote",
+        authority_tier="tier2_financial_press",
+        fallback_group="market_bars_quotes",
+        raw_fields=("symbol", "code", "name", "trade", "changepercent", "volume", "amount", "turnoverratio"),
+        canonical_fields=("instrument_symbol", "display_name", "last_price", "pct_chg", "volume_shares", "turnover_amount_cny", "board_code"),
+        missing_sentinels=("", "null", "None", "--"),
+        missing_policy="exclude halted/zero-trade rows from active breadth while keeping total_listed honest across Main/ChiNext/STAR/BSE",
+        unit_guard_policy="board-aware limit thresholds (10% Main, 20% ChiNext/STAR, 30% BSE, 5% ST); <=1 req/s/host",
     ),
     SourceNormalizationSpec(
         mapping_id="norm:cninfo:announcement",
@@ -81,6 +81,18 @@ CANONICAL_MATRIX: tuple[SourceNormalizationSpec, ...] = (
         missing_sentinels=("", "null"),
         missing_policy="derive headline from leading bracket 【...】 when title absent; preserve modified_time as new revision",
         unit_guard_policy="epoch seconds -> UTC timestamptz; strip non-A-share tickers",
+    ),
+    SourceNormalizationSpec(
+        mapping_id="norm:sina:news_724",
+        source_id="sina_finance_724",
+        domain_kind="news",
+        authority_tier="tier2_financial_press",
+        fallback_group="news_fast_724",
+        raw_fields=("id", "rich_text", "create_time", "docurl", "tag"),
+        canonical_fields=("item_id", "headline", "body_text", "published_at_utc", "source_url"),
+        missing_sentinels=("", "null"),
+        missing_policy="strip HTML tags; skip seen cursor items without breaking loop",
+        unit_guard_policy="Asia/Shanghai timestamp -> UTC timestamptz; regex 6-digit A-share symbol check",
     ),
     SourceNormalizationSpec(
         mapping_id="norm:eastmoney:news",
@@ -165,6 +177,18 @@ CANONICAL_MATRIX: tuple[SourceNormalizationSpec, ...] = (
         missing_sentinels=("", "-", "--", "null", "None"),
         missing_policy="provider-derived order-size classification kept under vendor namespace; missing leg -> None",
         unit_guard_policy="explicit raw_unit (CNY vs CNY_10000) converted to CNY; net flow signed finite Decimal",
+    ),
+    SourceNormalizationSpec(
+        mapping_id="norm:sina:fund_flow",
+        source_id="sina_fund_flow",
+        domain_kind="capital_flow",
+        authority_tier="tier2_financial_press",
+        fallback_group="capital_proxy_flow",
+        raw_fields=("opendate", "r0_net", "r1_net", "r2_net", "r3_net", "r0x_ratio"),
+        canonical_fields=("trade_date", "main_net_cny", "small_net_cny", "medium_net_cny", "large_net_cny", "super_large_net_cny", "main_net_inflow_ratio"),
+        missing_sentinels=("", "-", "--", "null", "None"),
+        missing_policy="kept strictly under sina.fund_flow namespace; never summed with eastmoney.fund_flow",
+        unit_guard_policy="CNY signed finite Decimal; main_net = r0_net + r1_net",
     ),
     SourceNormalizationSpec(
         mapping_id="norm:eastmoney:calendar",
@@ -553,8 +577,12 @@ def evaluate_polling_health(
         http_status = r.get("last_http_status") or r.get("http_status")
         zero_polls = int(r.get("consecutive_zero_yield_polls") or 0)
         http_200_like = (http_status == 200) or (rstate == "healthy")
+        # Daily/trading-hours sources legitimately have freshness_state='not_expected' after close or on weekends;
+        # never misclassify healthy off-hours sources as silent/degraded.
+        off_hours_ok = (rstate == "healthy" and fstate == "not_expected" and zero_polls < 3)
         is_silent = bool(
             http_200_like
+            and not off_hours_ok
             and (
                 (last_ok is not None and last_ok < cutoff)
                 or (last_ok is None and fstate in ("stale", "empty", "unknown"))
@@ -564,7 +592,7 @@ def evaluate_polling_health(
         )
         if rstate == "healthy" and not is_silent:
             healthy += 1
-            action = "normal_paced_polling"
+            action = "off_hours_standby" if off_hours_ok else "normal_paced_polling"
         elif is_silent:
             silent += 1
             degraded += 1

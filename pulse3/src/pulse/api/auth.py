@@ -1,18 +1,18 @@
 """Principal resolution for sessionAuth (cookie ``pulse_session``).
 
 Why: openapi declares cookie session auth for user-owned resources (layouts,
-watchlists, annotations, accounts). The platform is single-tenant behind an SSH
-tunnel, so a session token maps to a principal through PULSE_SESSIONS
+watchlists, annotations, accounts). The legacy tunnel session maps to a principal through PULSE_SESSIONS
 ("token=uuid,token2=uuid") or the file named by PULSE_SESSIONS_FILE (same format,
 one per line). PULSE_DEV_PRINCIPAL lets local development skip the cookie, but only when PULSE_ENV=dev AND the API
 host (config api_host) is a loopback address; any other combination refuses to start (``validate_dev_principal``).
 A cookie that is presented but unknown is always 403: it never falls back to the dev principal.
-Not covered: login UI, token issuance, multi-tenant authorization.
+Site authentication runs before these resource-level checks.
 """
 from __future__ import annotations
 
 import ipaddress
 import os
+import uuid
 from functools import lru_cache
 from pathlib import Path
 from uuid import UUID
@@ -21,6 +21,8 @@ from fastapi import Request
 
 from pulse import config
 from pulse.api.envelope import ApiError
+
+_SITE_USER_NS = uuid.uuid5(uuid.NAMESPACE_URL, "urn:pulse:site-user-principal:v1")
 
 
 @lru_cache(maxsize=1)
@@ -60,6 +62,16 @@ def validate_dev_principal() -> UUID | None:
 
 
 def principal(request: Request) -> UUID:
+    # 1) Multi-user site RBAC isolation: non-admin sub-accounts get their own
+    #    deterministic UUID so watchlists, annotations, and layouts NEVER collide with admin or peers.
+    #    Admin stays bound to PULSE_DEV_PRINCIPAL (or pulse_session) to preserve existing admin assets.
+    site_user = getattr(request.state, "site_user", None)
+    if isinstance(site_user, dict):
+        uname = str(site_user.get("username") or "").strip().lower()
+        role = str(site_user.get("role") or "").strip().lower()
+        if uname and role != "admin":
+            return uuid.uuid5(_SITE_USER_NS, uname)
+
     token = request.cookies.get("pulse_session")
     if token:                                     # a presented credential is authoritative: no fallback
         pid = _sessions().get(token)
@@ -70,3 +82,17 @@ def principal(request: Request) -> UUID:
     if dev is not None:
         return dev
     raise ApiError(403, "AUTH_REQUIRED", "需要有效会话")
+
+
+PRIVATE_READ_HEADERS = {"Cache-Control": "private, no-store", "Vary": "Cookie"}
+
+
+def require_account_read(request: Request, conn, account_id: UUID) -> UUID:
+    """Site members need an active account grant. Preserve the trusted local and site admin views."""
+    from pulse.application.portfolio_service import has_grant
+
+    pid = principal(request)
+    user = getattr(request.state, "site_user", None)
+    if isinstance(user, dict) and user.get("role") != "admin" and not has_grant(conn, pid, account_id, "read"):
+        raise ApiError(404, "NOT_FOUND", "账户不存在")
+    return pid

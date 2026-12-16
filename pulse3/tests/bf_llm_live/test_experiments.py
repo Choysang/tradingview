@@ -222,10 +222,11 @@ def test_cached_input_tokens_are_charged_at_the_cached_price_or_else_the_input_p
 # -- the allow-list guard -------------------------------------------------------------------------------------------------------
 def test_the_allow_list_defaults_to_luna_and_reads_the_environment_at_call_time(monkeypatch):
     monkeypatch.delenv(MG.ENV_ALLOWED, raising=False)
-    assert MG.allowed_models() == ("gpt-6-luna",) and MG.allowed_models({MG.ENV_ALLOWED: " , "}) == ("gpt-6-luna",)
+    assert MG.allowed_models() == ("gpt-6-luna", "gemini-4-neon") and MG.allowed_models({MG.ENV_ALLOWED: " , "}) == ("gpt-6-luna", "gemini-4-neon")
     assert MG.allowed_models({MG.ENV_ALLOWED: "a, b ,,c"}) == ("a", "b", "c")
     assert MG.require_allowed("gpt-6-luna") == "gpt-6-luna"
-    for bad in ("gpt-6.1-terra", "gpt-6-luna ", "GPT-6-LUNA", "", None):
+    assert MG.require_allowed("gemini-4-neon") == "gemini-4-neon"
+    for bad in ("gpt-6.1-terra", "gemini-2.5-pro", "gpt-6-luna ", "GPT-6-LUNA", "", None):
         with pytest.raises(MG.ModelNotAllowed):
             MG.require_allowed(bad)
     monkeypatch.setenv(MG.ENV_ALLOWED, "gpt-6.1-terra")

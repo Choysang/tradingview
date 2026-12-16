@@ -4,7 +4,7 @@
  * failed states are asserted explicitly.
  */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactElement } from 'react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
@@ -100,6 +100,34 @@ describe('plan summary', () => {
   });
 
   const entry = (over: Partial<RankingEntry>): RankingEntry => ({ instrument_id: IID(1), alpha_rank: 1, action_rank: null, relative_rank_score: '0.5', calibrated_probability: null, action_status: 'watching', explanation_ref: 'x', plan_ref: { plan_id: IID(50), plan_version: 3 }, ...over }) as RankingEntry;
+
+  it('loads ranking names near the viewport or on keyboard focus and releases observers', async () => {
+    const observers = new Map<Element, (visible: boolean) => void>();
+    vi.stubGlobal('IntersectionObserver', class {
+      private callback: (entries: { isIntersecting: boolean }[]) => void;
+      constructor(callback: (entries: { isIntersecting: boolean }[]) => void) { this.callback = callback; }
+      private element?: Element;
+      observe(element: Element) {
+        this.element = element;
+        observers.set(element, (visible) => this.callback([{ isIntersecting: visible }]));
+      }
+      disconnect() { if (this.element) observers.delete(this.element); }
+    });
+    const entries = [1, 2, 3].map(n => entry({ instrument_id: IID(n), alpha_rank: n, plan_ref: null }));
+    const { unmount } = renderAt(<RankingRows entries={entries} releaseId={RID} />);
+    const links = screen.getAllByRole('link');
+    expect(o.getStockWorkspace).not.toHaveBeenCalled();
+    act(() => observers.get(links[0]!)!(false));
+    expect(o.getStockWorkspace).not.toHaveBeenCalled();
+    act(() => observers.get(links[0]!)!(true));
+    expect(await screen.findByText('名称01')).toBeTruthy();
+    fireEvent.focus(links[2]!);
+    expect(await screen.findByText('名称03')).toBeTruthy();
+    expect(o.getStockWorkspace.mock.calls.map(([id, q]) => [id, q.release_id])).toEqual([[IID(1), RID], [IID(3), RID]]);
+    expect(observers.size).toBe(1);
+    unmount();
+    expect(observers.size).toBe(0);
+  });
 
   it('each ranking row with a plan_ref shows its plan summary; a row without one shows none', async () => {
     o.getTradePlan.mockResolvedValue(env(plan()) as never);

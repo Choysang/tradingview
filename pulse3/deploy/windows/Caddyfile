@@ -27,12 +27,22 @@ https://{$PULSE_PUBLIC_HOST} {
 	request_body {
 		max_size 16MB
 	}
-	encode zstd gzip
 	header {
 		X-Content-Type-Options nosniff
 		Referrer-Policy same-origin
 		X-Frame-Options DENY
 		-Server
 	}
-	reverse_proxy 127.0.0.1:8200
+	@sse {
+		path /v1/x/stream-registered-updates /v1/x/a/market-tape/stream /v1/x/bf/live/stream
+	}
+	handle @sse {
+		reverse_proxy 127.0.0.1:8200 {
+			flush_interval -1
+		}
+	}
+	handle {
+		encode zstd gzip
+		reverse_proxy 127.0.0.1:8200
+	}
 }

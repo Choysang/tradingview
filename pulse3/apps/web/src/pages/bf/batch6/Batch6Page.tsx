@@ -4,6 +4,7 @@
  * Forward: progress toward 40 signal days; descriptive figures at 20; a verdict only at 40. Numbers come from the server; this file formats only.
  */
 import { Badge } from '../../../components/Badges';
+import { ScrollableTable } from '../../../components/ScrollableTable';
 import { EmptyState, ErrorState, Loading, SectionTitle } from '../../../components/States';
 import './batch6.css';
 import { useOverview } from './api';
@@ -37,7 +38,7 @@ export function progressShare(done: number, target: number): number {
 export function HistoryTable({ rows, verdicts }: { rows: HistoryRow[]; verdicts: HistoryBlock['verdicts'] }) {
   const v = new Map(verdicts.map((x) => [x.hypothesis, x]));
   return (
-    <div className="b6-table-wrap">
+    <div className="table-wrap">
       <table className="b6-table" aria-label="历史结果">
         <thead>
           <tr>
@@ -77,7 +78,7 @@ export function ForwardCard({ r }: { r: ForwardRow }) {
         <span style={{ width: `${progressShare(r.experiment_signal_days, r.target_days)}%` }} />
       </div>
       <p>有信号的交易日 {r.experiment_signal_days} / {r.target_days}（本假设 {r.signal_days} 日，至少 25 日）；已评估 {r.days_evaluated} 个交易日</p>
-      <table className="b6-table" aria-label={`${r.hypothesis} 数字`}>
+      <ScrollableTable className="b6-table" aria-label={`${r.hypothesis} 数字`}>
         <tbody>
           <tr><th className="left">信号 / 成交</th><td>{r.signals} / {r.filled}（成交率 {pct(r.fill_rate, 1)}）；卖不掉待顺延 {r.exit_deferred}，已了结 {r.resolved_later}</td></tr>
           <tr><th className="left">扣费后均值（{tag}）</th><td>{pct(r.mean_ret_net)}</td></tr>
@@ -85,7 +86,7 @@ export function ForwardCard({ r }: { r: ForwardRow }) {
           <tr><th className="left">p / Holm p</th><td>{r.state === 'collecting' ? '—' : num(r.p_value, 4)} / {r.state === 'judged' ? num(r.holm_p_adj, 4) : '—'}</td></tr>
           <tr><th className="left">判定</th><td>{r.state === 'judged' ? (r.passed ? '通过' : '未通过') : '满 40 个信号日之前不判定'}{r.reason && r.state === 'judged' ? `：${r.reason}` : ''}</td></tr>
         </tbody>
-      </table>
+      </ScrollableTable>
     </section>
   );
 }

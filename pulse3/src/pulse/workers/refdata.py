@@ -95,6 +95,12 @@ def _codes(a, rs: RefDataService, svc: DataService) -> list[str]:
         return universe_codes(svc.conn, svc.lake)
     frame = rs.read_frame(C.LISTING_DATASET)
     if frame is None:
+        from pulse.workers.ingest import universe_codes
+
+        fallback = universe_codes(svc.conn, svc.lake)
+        if fallback:
+            print(f"note: native listing dataset absent; falling back to research universe ({len(fallback)} codes)", file=sys.stderr)
+            return fallback
         raise SystemExit("no native listing dataset: run the `listings` command first")
     return sorted(c for c in frame["code"].to_list() if c.startswith(MAIN_PREFIXES))
 

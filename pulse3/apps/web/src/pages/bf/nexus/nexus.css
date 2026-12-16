@@ -1,24 +1,25 @@
 /* Nexus 2026 Unified Workbench & Hub Styles (A-Share convention: --up red, --down green, --accent blue) */
-
-.nx-grid-2 {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
-  gap: 12px;
-}
+/* .nx-grid-2 is defined globally in styles.css with min(100%, 340px) so lazy CSS never breaks mobile layouts. */
 
 .nx-grid-3 {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
   gap: 10px;
 }
 
 .nx-grid-4 {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
   gap: 10px;
 }
 
+.nx-gauge-box.is-selected {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
 .nx-banner {
+  overflow-wrap: anywhere;
   background: linear-gradient(135deg, var(--surface) 0%, var(--surface-2) 100%);
   border: 1px solid var(--border);
   border-left: 4px solid var(--accent);

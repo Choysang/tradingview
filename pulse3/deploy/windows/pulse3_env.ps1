@@ -44,9 +44,13 @@ if ($cutover) {
     $env:PULSE_SYNC_EXECUTOR = '1'                                              # health-page sync runs execute only after the cutover
     if (Test-Path "$root\secrets\push_webhook.url") { $env:PULSE_PUSH_WEBHOOK_FILE = "$root\secrets\push_webhook.url" }   # phone push moves from the old PulseNewsAlerts
 }
-# Key and tools live under C:\pulse3 only (key: set_openai_key.ps1; tools: the copies made once from the old install, 2026-11).
+# Keys and tools live under C:\pulse3 only (keys: set_openai_key.ps1 / set_gemini_key.ps1 / set_hithink_key.ps1; tools: the copies made once from the old install, 2026-11).
 # The fallbacks to the C:\pulse copies are gone: the retirement deletes them.
 if (Test-Path "$root\secrets\openai.key") { $env:PULSE_OPENAI_KEY_FILE = "$root\secrets\openai.key" }
+if (Test-Path "$root\secrets\gemini.key") { $env:PULSE_GEMINI_KEY_FILE = "$root\secrets\gemini.key" }
+# A missing server key must never fall back to a desktop credential.
+$env:PULSE_HITHINK_KEY_FILE = "$root\secrets\hithink.key"
+$env:PULSE_HITHINK_OFF_FILE = "$root\switches\hithink.off"
 $tools = "$root\tools"
 $pyrel = 'python\cpython-3.13.15-windows-x86_64-none\python.exe'
 $uv = "$tools\uv.exe"

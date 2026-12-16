@@ -8,28 +8,17 @@ import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
-from pulse.adapters.postgres import db, migrate
+import pg_fixture_util as PG
+from pulse.adapters.postgres import db
 
-ADMIN = os.environ.get("PULSE_TEST_ADMIN_DSN", "postgresql://postgres@127.0.0.1:55432/postgres")
 OPS = uuid.UUID(int=7)
 OUTSIDER = uuid.UUID(int=8)
 
 
 @pytest.fixture(scope="module")
 def dsn():
-    try:
-        with psycopg.connect(ADMIN, connect_timeout=3):
-            pass
-    except Exception:
-        pytest.skip("PostgreSQL not reachable")
-    name = f"pulse_sync_{uuid.uuid4().hex[:10]}"
-    with psycopg.connect(ADMIN, autocommit=True) as c:
-        c.execute(f'create database "{name}"')
-    out = psycopg.conninfo.make_conninfo(ADMIN, dbname=name)
-    migrate.apply(out)
-    yield out
-    with psycopg.connect(ADMIN, autocommit=True) as c:
-        c.execute(f'drop database if exists "{name}" with (force)')
+    with PG.fresh_db("pulse_sync") as out:
+        yield out
 
 
 @pytest.fixture()

@@ -13,12 +13,12 @@ pytestmark = pytest.mark.pg
 
 
 class Mcp:
-    def __init__(self, api, cookies: dict | None = None):
-        self.api, self.cookies, self._id = api, api.cookies() if cookies is None else cookies, 0
+    def __init__(self, api, headers: dict | None = None):
+        self.api, self.headers, self._id = api, api.session_headers() if headers is None else headers, 0
 
     def raw(self, body, headers: dict | None = None):
         kw = {"content": body} if isinstance(body, (bytes, str)) else {"json": body}
-        return self.api.c.post("/mcp", cookies=self.cookies, headers=headers or {}, **kw)
+        return self.api.c.post("/mcp", headers={**self.headers, **(headers or {})}, **kw)
 
     def rpc(self, method: str, params: dict | None = None):
         self._id += 1
@@ -142,10 +142,10 @@ def test_call_with_query_parameters_and_a_missing_resource_is_a_tool_error_with_
 def test_extension_and_backfill_tools_validate_through_their_own_routes(mcp):
     rid = str(uuid.uuid4())
     res = mcp.call("queryMarketToday", release_id=rid)["result"]                       # extension request travels as query text
-    rest = mcp.api.c.get("/v1/x/query-market-today", params={"release_id": rid}, cookies=mcp.cookies)
+    rest = mcp.api.c.get("/v1/x/query-market-today", params={"release_id": rid}, headers=mcp.headers)
     assert res["isError"] is True and res["structuredContent"]["error"]["code"] == rest.json()["error"]["code"]
     found = mcp.call("instrument_search_v1_x_bf_board_instrument_search_get", q="600", limit=3)["result"]   # backfill route, OpenAPI params
-    rest_found = mcp.api.c.get("/v1/x/bf/board/instrument-search", params={"q": "600", "limit": "3"}, cookies=mcp.cookies)
+    rest_found = mcp.api.c.get("/v1/x/bf/board/instrument-search", params={"q": "600", "limit": "3"}, headers=mcp.headers)
     assert found["isError"] == (rest_found.status_code >= 400)
     assert strip_meta(found["structuredContent"]) == strip_meta(rest_found.json())
     assert R._query_value(["a", "b"], json_params=False) == "a,b" and R._query_value(["a", "b"], json_params=True) == '["a","b"]'
@@ -173,12 +173,12 @@ def test_session_tools_follow_the_rest_principal_rules(fresh, api_on, monkeypatc
     me = uuid.uuid4()
     api = api_on(dsn, me)
     with_cookie = Mcp(api)
-    rest_ok = api.c.get("/v1/x/bf/fusion/status", cookies=api.cookies())
+    rest_ok = api.c.get("/v1/x/bf/fusion/status", headers=api.session_headers())
     mine = with_cookie.call("getFusionStatus")["result"]
     assert mine["isError"] == (rest_ok.status_code >= 400) and mine["structuredContent"]["meta"]["contract_version"]
     assert mine["structuredContent"].get("error", {}).get("code") != "AUTH_REQUIRED"
-    for cookies in ({}, {"pulse_session": "tok-unknown"}):                                  # no session / a session nobody issued
-        anon = Mcp(api, cookies)
+    for headers in ({}, {"Cookie": "pulse_session=tok-unknown"}):                                  # no session / a session nobody issued
+        anon = Mcp(api, headers)
         assert anon.rpc("tools/list")["result"]["tools"], "listing is public like the manifest"
         assert anon.call("getDataStatus")["result"]["isError"] is False                       # a public read needs no session
         denied = anon.call("getFusionStatus")["result"]

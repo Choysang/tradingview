@@ -27,6 +27,7 @@ from datetime import date, datetime, timedelta, timezone
 
 from pulse import config
 from pulse.adapters.lake import LakeStore
+from pulse.adapters.models.gemini_compat import GeminiCompatProvider
 from pulse.adapters.models.openai_compat import OpenAICompatProvider
 from pulse.adapters.models.port import claim_extraction_policy
 from pulse.adapters.models.rules import RulesProvider
@@ -34,7 +35,7 @@ from pulse.adapters.models.runner import ModelRunner
 from pulse.adapters.postgres import db
 from pulse.adapters.sources.cls_news import ClsNewsAdapter
 from pulse.adapters.sources.eastmoney_news import EastmoneyNewsAdapter
-from pulse.adapters.sources.fundflow import FundFlowAdapter
+from pulse.adapters.sources.fundflow import FundFlowAdapter, SinaFundFlowAdapter
 from pulse.adapters.sources.guba import GubaAdapter
 from pulse.adapters.sources.http import RateLimitedClient, SourceBlocked
 from pulse.adapters.sources.lhb import LhbAdapter
@@ -53,7 +54,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--page-size", type=int, default=30)
     p = sub.add_parser("claims")
     p.add_argument("--limit", type=int, default=500)
-    p.add_argument("--provider", choices=("rules", "openai"), default="rules")
+    p.add_argument("--provider", choices=("rules", "openai", "gemini"), default="rules")
     p = sub.add_parser("community")
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--codes", nargs="+")
@@ -96,6 +97,13 @@ def run(argv: list[str] | None = None) -> int:
             return 1
         providers["openai_compat"] = oa
         policy = claim_extraction_policy("openai_compat", oa.locator, rollout_state="candidate")
+    elif a.cmd == "claims" and a.provider == "gemini":
+        gm = GeminiCompatProvider.from_env()
+        if gm is None:
+            print("gemini provider not enabled: PULSE_GEMINI_KEY_FILE is unset or unreadable; using nothing", file=sys.stderr)
+            return 1
+        providers["gemini"] = gm
+        policy = claim_extraction_policy("gemini", gm.locator, rollout_state="candidate")
     from pulse.adapters.models.rules import LOCATOR
 
     if a.cmd == "claims" and a.provider == "rules":
@@ -125,7 +133,11 @@ def run(argv: list[str] | None = None) -> int:
             if a.days:
                 out.append(svc.ingest_lhb(LhbAdapter(client), _weekdays(a.days, datetime.now(timezone.utc).astimezone().date())))
         elif a.cmd == "fundflow":
-            out.append(svc.ingest_fundflow(FundFlowAdapter(client), a.codes, limit=a.limit))
+            sina_client = RateLimitedClient(min_interval_seconds=max(1.0, a.min_interval))
+            try:
+                out.append(svc.ingest_fundflow(FundFlowAdapter(client), a.codes, limit=a.limit, sina_adapter=SinaFundFlowAdapter(sina_client)))
+            finally:
+                sina_client.close()
         for s in out:
             print(s.render())
         if a.cmd == "counts" or out:

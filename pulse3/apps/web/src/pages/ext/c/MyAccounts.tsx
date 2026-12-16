@@ -4,6 +4,7 @@ import { useMemo, useState } from 'react';
 import { Badge, MissingText } from '../../../components/Badges';
 import { EmptyState, Loading, SectionTitle } from '../../../components/States';
 import { fmtInt, fmtTime, SIDE_LABEL } from '../../../lib/format';
+import { handleTabListKeyDown } from '../../../lib/a11y';
 import { extGet } from './api';
 import { ArtifactView, ExtError, LoadMore, Pending, StockLink, Strip, useNowAnchor, usePaged } from './common';
 import { fmtMetricValue } from './fmt';
@@ -126,8 +127,8 @@ export function MyAccounts() {
               </select>
             </label>
           </div>
-          <div className="tabs" role="tablist" aria-label="账户视图">
-            {TABS.map(([k, l]) => <button key={k} role="tab" id={`acct-tab-${k}`} aria-selected={tab === k} aria-controls="acct-panel" onClick={() => setTab(k)}>{l}</button>)}
+          <div className="tabs" role="tablist" aria-label="账户视图" onKeyDown={handleTabListKeyDown}>
+            {TABS.map(([k, l]) => <button key={k} role="tab" id={`acct-tab-${k}`} aria-selected={tab === k} tabIndex={tab === k ? 0 : -1} aria-controls="acct-panel" onClick={() => setTab(k)}>{l}</button>)}
           </div>
           <div id="acct-panel" role="tabpanel" aria-labelledby={`acct-tab-${tab}`}>
             {tab !== 'opportunities' && (ctxQ.isLoading ? <Loading /> : ctxQ.error ? <ExtError error={ctxQ.error} onRetry={() => { void ctxQ.refetch(); }} what="读模型" /> : null)}

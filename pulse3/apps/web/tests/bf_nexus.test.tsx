@@ -11,7 +11,9 @@ import {
   buildMockSectorDeepDive,
   buildMockStockPro,
 } from '../mock/bf_nexus';
-import { createMockState, currentRelease } from '../mock/handler';
+import { createMockState, currentRelease, handle } from '../mock/handler';
+import { INSTRUMENTS } from '../mock/market';
+import { ops } from '../src/api/ops';
 import { ToastProvider } from '../src/components/Toast';
 import { PapersAndBenchmarkView, SwissArenaView } from '../src/pages/bf/nexus/ArenaAndPapersPanel';
 import { NexusHubPage } from '../src/pages/bf/nexus/NexusHubPage';
@@ -89,6 +91,7 @@ function renderApp(el: ReactElement, initialEntry = '/') {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -118,7 +121,7 @@ describe('Nexus 3.5 Unified Hub, Sector Top Picks, Stock Pro Workbench & Swiss A
     expect(screen.getByText(/新口径M1剪刀差/)).toBeInTheDocument();
     expect(screen.getByText(/北向日度停更后五大高频资金替代锚/)).toBeInTheDocument();
     expect(screen.getByText(/新华社与巨潮交叉核验/)).toBeInTheDocument();
-    expect(screen.getByText(/RAPTOR 实时消息面调权/)).toBeInTheDocument();
+    expect(screen.getByText(/盘中突发消息动态加减分/)).toBeInTheDocument();
     expect(screen.getAllByText(/gpt-6-luna/).length).toBeGreaterThan(0);
     expect(screen.getByText(/注册总源 4/)).toBeInTheDocument();
     const pollingSec = screen.getByRole('region', { name: '多信息源防静默轮询健康监控' });
@@ -187,6 +190,84 @@ describe('Nexus 3.5 Unified Hub, Sector Top Picks, Stock Pro Workbench & Swiss A
     expect(screen.getByText('EMA(20)')).toBeInTheDocument();
     expect(screen.getByText('SMA(200)')).toBeInTheDocument();
     expect(screen.getByText('MACD(12,26,9)')).toBeInTheDocument();
+
+    // Keyboard navigation on Multi-Timeframe Rating tablist (WCAG roving tabIndex + ArrowRight/ArrowLeft)
+    const user = userEvent.setup();
+    const mtfList = screen.getByRole('tablist', { name: '多周期技术评级切换' });
+    const mtfTabs = within(mtfList).getAllByRole('tab');
+    expect(mtfTabs[0]).toHaveAttribute('aria-selected', 'true');
+    expect(mtfTabs[0]).toHaveAttribute('tabindex', '0');
+    expect(mtfTabs[1]).toHaveAttribute('tabindex', '-1');
+    mtfTabs[0]!.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(mtfTabs[1]).toHaveAttribute('aria-selected', 'true');
+    expect(mtfTabs[1]).toHaveAttribute('tabindex', '0');
+    expect(mtfTabs[0]).toHaveAttribute('tabindex', '-1');
+    await user.keyboard('{ArrowLeft}');
+    expect(mtfTabs[0]).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('supports WCAG ArrowRight/ArrowLeft/Home/End keyboard navigation on StockPage K-line 周期 tablist', async () => {
+    const inst = INSTRUMENTS[0]!;
+    const callMock = <T,>(path: string, query: Record<string, string | undefined> = {}, method = 'GET', body?: unknown): Promise<T> => {
+      const qs = new URLSearchParams();
+      for (const [k, v] of Object.entries(query)) if (v !== undefined) qs.set(k, v);
+      const res = handle(state, { method, path, query: qs, headers: method === 'PUT' ? { 'idempotency-key': `k-${Math.random()}` } : {}, body });
+      if (res.status >= 400) return Promise.reject(new Error(`HTTP ${res.status}`));
+      return Promise.resolve(res.body as T);
+    };
+    vi.spyOn(ops, 'getCurrentRelease').mockImplementation((slot) => callMock('/v1/releases/current', { slot_key: slot }));
+    vi.spyOn(ops, 'getRelease').mockImplementation((id) => callMock(`/v1/releases/${id}`));
+    vi.spyOn(ops, 'getStockWorkspace').mockImplementation((id, q) => callMock(`/v1/stocks/${id}/workspace`, { release_id: q.release_id, view_kind: q.view_kind }));
+    vi.spyOn(ops, 'getStockBars').mockImplementation((id, q) => callMock(`/v1/stocks/${id}/bars`, q as unknown as Record<string, string | undefined>));
+    vi.spyOn(ops, 'getStockQuote').mockImplementation((id, q) => callMock(`/v1/stocks/${id}/quote`, q as unknown as Record<string, string | undefined>));
+    vi.spyOn(ops, 'getLayout').mockImplementation((id) => callMock(`/v1/workspace-layouts/${id}`));
+    vi.spyOn(ops, 'saveLayout').mockImplementation((id, body, key) => {
+      const res = handle(state, { method: 'PUT', path: `/v1/workspace-layouts/${id}`, query: new URLSearchParams(), headers: { 'idempotency-key': key }, body });
+      if (res.status >= 400) return Promise.reject(new Error(`HTTP ${res.status}`));
+      return Promise.resolve(res.body as never);
+    });
+    vi.spyOn(ops, 'listWatchlists').mockImplementation(() => callMock('/v1/watchlists'));
+    vi.spyOn(ops, 'listAnnotations').mockImplementation((q) => callMock('/v1/annotations', q as unknown as Record<string, string | undefined>));
+    vi.spyOn(ops, 'listStrategies').mockImplementation(() => callMock('/v1/strategies'));
+    vi.spyOn(ops, 'getStockEvidence').mockImplementation((id, q) => callMock(`/v1/stocks/${id}/evidence`, q as unknown as Record<string, string | undefined>));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request) => {
+        const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url, 'http://localhost');
+        if (u.pathname === `/v1/x/bf/nexus/stocks/${inst.id}/pro`) return ok(buildMockStockPro(rel, inst.id));
+        return fail404();
+      }),
+    );
+
+    renderApp(
+      <Routes>
+        <Route path="/stock/:instrumentId" element={<StockPage />} />
+      </Routes>,
+      `/stock/${inst.id}?release=${rel.id}`,
+    );
+
+    const klineList = await screen.findByRole('tablist', { name: '周期' });
+    const klineTabs = within(klineList).getAllByRole('tab');
+    const selectedInit = klineTabs.find((t) => t.getAttribute('aria-selected') === 'true')!;
+    expect(selectedInit).toBeTruthy();
+    expect(selectedInit).toHaveAttribute('tabindex', '0');
+    const initIdx = klineTabs.indexOf(selectedInit);
+    const nextIdx = (initIdx + 1) % klineTabs.length;
+    expect(klineTabs[nextIdx]).toHaveAttribute('tabindex', '-1');
+
+    const user = userEvent.setup();
+    selectedInit.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(klineTabs[nextIdx]).toHaveAttribute('aria-selected', 'true');
+    expect(klineTabs[nextIdx]).toHaveAttribute('tabindex', '0');
+    expect(selectedInit).toHaveAttribute('tabindex', '-1');
+
+    await user.keyboard('{End}');
+    expect(klineTabs[klineTabs.length - 1]).toHaveAttribute('aria-selected', 'true');
+
+    await user.keyboard('{Home}');
+    expect(klineTabs[0]).toHaveAttribute('aria-selected', 'true');
   });
 
   it('seamlessly falls back to NexusFallbackStockWorkbench with PriceChart K-line workbench when /v1/stocks/:id/workspace returns 404', async () => {
@@ -219,7 +300,7 @@ describe('Nexus 3.5 Unified Hub, Sector Top Picks, Stock Pro Workbench & Swiss A
     expect(screen.getByText(/全市场覆盖 · PostgreSQL 工作台持久化/)).toBeInTheDocument();
     expect(screen.getByText(/K线图与买卖锚点工作台（1d · 20 根）/)).toBeInTheDocument();
     expect(screen.getByRole('img', { name: 'K线图' })).toBeInTheDocument();
-    expect(screen.getByText(/Nexus 多维综合买卖点与持有计划/)).toBeInTheDocument();
+    expect(screen.getByText(/多维综合买卖点与持有计划/)).toBeInTheDocument();
     expect(seenUrls.some((s) => s.includes('adjustment=raw'))).toBe(true);
   });
 
@@ -241,12 +322,12 @@ describe('Nexus 3.5 Unified Hub, Sector Top Picks, Stock Pro Workbench & Swiss A
       </div>,
     );
 
-    expect(await screen.findByText(/Glicko-2 保守下界/)).toBeInTheDocument();
-    expect(screen.getAllByText('1628.20').length).toBeGreaterThan(0);
+    expect(await screen.findByText(/保守战力下界评分/)).toBeInTheDocument();
+    expect(screen.getAllByText(/1628\.20/).length).toBeGreaterThan(0);
     expect(screen.getAllByText(/18\.4200%/).length).toBeGreaterThan(0);
-    // paperStrat has pfs_robustness: null -> rendered as 0.910 / 缺失, never 0.000
-    expect(screen.getByText('0.910 / 缺失')).toBeInTheDocument();
-    expect(screen.getByText(/AlphaPROBE 自动挖掘与正交门控候选池/)).toBeInTheDocument();
+    // paperStrat has pfs_robustness: null -> rendered as 排名稳 0.910 / 抗噪 缺失, never 0.000
+    expect(screen.getByText(/0\.910 \/ 抗噪 缺失/)).toBeInTheDocument();
+    expect(screen.getByText(/系统自动挖掘的新战法候选与五道质检/)).toBeInTheDocument();
     expect(screen.getByText(/缩量乖离正交残差因子 v2/)).toBeInTheDocument();
     expect(await screen.findByText(/AlphaSAGE: Structure-Aware Alpha Mining/)).toBeInTheDocument();
     expect((await screen.findAllByText(/GIPS-AShare-2026-v1/)).length).toBeGreaterThan(0);

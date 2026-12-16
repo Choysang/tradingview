@@ -30,12 +30,12 @@ from pulse.adapters.postgres.commands import PgCommandStore
 from pulse.api.auth import principal
 from pulse.api.deps import conn_dep
 from pulse.api.envelope import ApiError, meta, respond, respond_ext
+from pulse.api.request_validation import check_params, check_request, integer_field, query_value
 from pulse.application import alert_service, calendar_service, ops_service, portfolio_service, workspace_service
 from pulse.application.ports.errors import Conflict
 
 router = APIRouter(prefix="/v1/x")
 MAX_PAGE = 200
-INT_REFS = {"SafeInteger", "PositiveInteger"}
 UUID_KEYS = {"rule_id", "object_id", "account_id", "instrument_id", "release_id", "based_on_release_id", "plan_id", "snapshot_id", "raw_object_id", "job_id",
              "proposal_id", "export_id", "seat_id", "cluster_id", "experiment_id", "annotation_id", "alert_id", "calendar_event_id"}
 SERVICE_ERRORS = (portfolio_service.PortfolioError, calendar_service.IntelError, workspace_service.WorkspaceError, alert_service.AlertError, ops_service.OpsError)
@@ -43,10 +43,6 @@ SERVICE_ERRORS = (portfolio_service.PortfolioError, calendar_service.IntelError,
 
 def _api(e: Exception) -> ApiError:
     return ApiError(e.status, e.code, e.message)           # type: ignore[attr-defined]
-
-
-def _ext_version() -> str:
-    return contracts._load("extension.schema.json")["x-contract-version"]
 
 
 def _ts(s: Any) -> datetime:
@@ -57,61 +53,32 @@ def _win(w: dict) -> dict:
     return {"start": _ts(w["start"]), "end": _ts(w["end"])}
 
 
-def _kind(prop: dict) -> str:
-    refs: list[str] = []
-
-    def walk(x: Any) -> None:
-        if isinstance(x, dict):
-            if "$ref" in x:
-                refs.append(x["$ref"].split("/")[-1])
-            for v in x.values():
-                walk(v)
-        elif isinstance(x, list):
-            for v in x:
-                walk(v)
-    walk(prop)
-    return "int" if INT_REFS & set(refs) else "str"
-
-
-def _violation(e: contracts.ContractViolation) -> ApiError:
-    return ApiError(400, "INVALID_CONTRACT", "请求不符合合同",
-                    field_errors=[{"path": x.split(":", 1)[0] or "/", "code": "invalid", "message": x.split(":", 1)[-1].strip()[:200]} for x in e.errors[:10]])
-
-
 def query_params(op: str, request: Request) -> dict[str, Any]:
-    props = contracts._load("extension.schema.json")["$defs"][f"{op}Request"]["properties"]
+    definition = contracts.schema(contracts.EXT_ID)["$defs"][f"{op}Request"]
+    props = definition["properties"]
     q = request.query_params
-    unknown = sorted(set(q) - set(props))
-    if unknown:
-        raise ApiError(400, "INVALID_CONTRACT", "未知参数: " + ", ".join(unknown),
-                       field_errors=[{"path": "/" + u, "code": "unknown_parameter", "message": "不在请求合同中"} for u in unknown])
+    check_params(request, props)
     out: dict[str, Any] = {}
     for name, prop in props.items():
         raw = q.get(name)
         if raw is None or raw == "":
             continue
-        if raw[:1] in ("{", "["):
-            try:
-                out[name] = json.loads(raw)
-            except ValueError as e:
-                raise ApiError(400, "INVALID_CONTRACT", f"{name} 不是合法 JSON") from e
+        if raw.startswith(("{", "[")):
+            out[name] = query_value(raw, name)
         elif raw == "null":
             out[name] = None
-        elif _kind(prop) == "int":
+        elif integer_field(prop):
             try:
                 out[name] = int(raw)
             except ValueError as e:
                 raise ApiError(400, "INVALID_CONTRACT", f"{name} 必须是整数") from e
         else:
             out[name] = raw
-    for name, prop in props.items():                      # nullable-but-required fields may be omitted: absent means null
-        if name not in out and name in contracts._load("extension.schema.json")["$defs"][f"{op}Request"].get("required", []):
-            if "anyOf" in json.dumps(prop) and "null" in json.dumps(prop):
-                out[name] = None
-    try:
-        contracts.check(f"{op}Request", out, contracts.EXT_ID)
-    except contracts.ContractViolation as e:
-        raise _violation(e) from e
+    # A missing, required nullable filter has the same meaning as explicit null.
+    for name in definition.get("required", []):
+        if name not in out and any(branch.get("type") == "null" for branch in props[name].get("anyOf", [])):
+            out[name] = None
+    check_request(f"{op}Request", out, contracts.EXT_ID)
     return out
 
 
@@ -162,13 +129,10 @@ def _command(op: str, request: Request, body: dict, key: str, conn, handler, sta
     if body.get("idempotency_key", key) != key:
         raise ApiError(400, "INVALID_CONTRACT", "body.idempotency_key 与 Idempotency-Key 不一致")
     req = {**body, "idempotency_key": key}
-    try:
-        contracts.check(f"{op}Request", req, contracts.EXT_ID)
-    except contracts.ContractViolation as e:
-        raise _violation(e) from e
+    check_request(f"{op}Request", req, contracts.EXT_ID)
     typed = _typed(req)
     res = _guard(lambda: PgCommandStore(conn).execute(
-        principal_id=pid, operation_id=op, idempotency_key=key, request=req, response_contract_id=contracts.EXT_ID, response_schema_version=_ext_version(),
+        principal_id=pid, operation_id=op, idempotency_key=key, request=req, response_contract_id=contracts.EXT_ID, response_schema_version=contracts.schema(contracts.EXT_ID)["x-contract-version"],
         handler=lambda c: handler(c, pid, typed, key), ttl=timedelta(days=7)))
     return respond_ext(op, res.response, meta(), status=status)
 

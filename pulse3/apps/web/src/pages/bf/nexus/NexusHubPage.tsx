@@ -13,13 +13,16 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
+import { handleTabListKeyDown } from '../../../lib/a11y';
 import { Badge } from '../../../components/Badges';
-import { stockHref } from '../../../components/Lists';
+import { ScrollableTable } from '../../../components/ScrollableTable';
+import { WatchStar, stockHref } from '../../../components/Lists';
 import { MetaStrip } from '../../../components/MetaStrip';
 import { ReleaseBar } from '../../../components/ReleaseBar';
 import { EmptyState, ErrorState, Loading, SectionTitle } from '../../../components/States';
 import { useReleaseSelection } from '../../../hooks/useRelease';
 import { fmtTime } from '../../../lib/format';
+import { useLiveQuotesBatch } from '../live/api';
 import {
   type CrossVerifiedFlash,
   fmtVal,
@@ -80,10 +83,15 @@ export function NexusHubPage() {
   const q = useQuery({
     queryKey: ['bf-nexus', 'hub', track, rid ?? 'latest'],
     queryFn: ({ signal }) => nexusOps.hub({ track, limit: 20, ...(rid ? { release_id: rid } : {}) }, signal),
-    staleTime: 30_000,
+    staleTime: 20_000,
+    refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
   });
 
   const d = q.data?.data;
+  const pickIds = (d?.picks ?? []).map((p) => p.instrument_id);
+  const liveQuotesQ = useLiveQuotesBatch(pickIds, pickIds.length > 0);
+  const liveByIid = new Map((liveQuotesQ.data?.data.items ?? []).map((it) => [it.instrument_id, it]));
 
   return (
     <div className="page">
@@ -92,7 +100,12 @@ export function NexusHubPage() {
       <SectionTitle
         title="Nexus 全域五维选股与情报总控中枢"
         hint="多源交叉核验消息面 + 五维国内外资金宏观映射 + RAPTOR 实时调权 + 瑞士轮正交冠军策略「取其精华、去其糟粕」排序。点击任意个股直达全周期技术面与做T网格工作台。"
-        right={<Link className="btn btn-small" to="/strategies?tab=arena">查看瑞士轮策略天梯 →</Link>}
+        right={
+          <div className="chips">
+            <Link className="btn btn-small btn-on" to="/live">实时选股雷达 →</Link>
+            <Link className="btn btn-small" to="/strategies?tab=arena">查看瑞士轮策略天梯 →</Link>
+          </div>
+        }
       />
 
       {q.isLoading && <Loading label="合成五维因子矩阵与正交选股榜单…" />}
@@ -136,12 +149,13 @@ export function NexusHubPage() {
           <section className="card" aria-label="按推荐顺序排列个股总榜">
             <div className="nx-pick-head">
               <h3>精选个股推荐总榜（按正交合成得分严格排序）</h3>
-              <div className="segmented" role="tablist" aria-label="选股周期赛道">
+              <div className="segmented" role="tablist" aria-label="选股周期赛道" onKeyDown={handleTabListKeyDown}>
                 {TRACKS.map((t) => (
                   <button
                     key={t.key}
                     role="tab"
                     aria-selected={track === t.key}
+                    tabIndex={track === t.key ? 0 : -1}
                     className={track === t.key ? 'on' : ''}
                     onClick={() => setTrack(t.key)}
                   >
@@ -160,14 +174,25 @@ export function NexusHubPage() {
               </EmptyState>
             ) : (
               <div className="nx-grid-2">
-                {d.picks.map((p) => (
+                {d.picks.map((p) => {
+                  const lq = liveByIid.get(p.instrument_id);
+                  const pctNum = lq?.pct_chg != null ? Number(lq.pct_chg) : null;
+                  const pctCls = pctNum != null && Number.isFinite(pctNum) ? (pctNum > 0 ? 'nx-up' : pctNum < 0 ? 'nx-down' : '') : '';
+                  return (
                   <article key={p.instrument_id} className="nx-pick-card">
                     <div className="nx-pick-head">
                       <div className="chips">
                         <span className="nx-rank-pill">#{p.rank}</span>
+                        <WatchStar instrumentId={p.instrument_id} releaseId={d.release_id ?? null} />
                         <Link to={stockHref(p.instrument_id, d.release_id)}>
                           <b>{p.display_name}</b> <span className="mono muted">{p.symbol}</span>
                         </Link>
+                        {lq?.price && (
+                          <span className={`mono small ${pctCls}`} title={lq.quote_at ? `最新快照 ${fmtTime(lq.quote_at)}` : '最新盘中快照'}>
+                            <b>¥{lq.price}</b>
+                            {pctNum != null && Number.isFinite(pctNum) ? ` (${pctNum > 0 ? '+' : ''}${pctNum.toFixed(2)}%)` : ''}
+                          </span>
+                        )}
                         {p.sector_node && (
                           <Link
                             className="badge badge-neutral"
@@ -193,7 +218,8 @@ export function NexusHubPage() {
                       {p.catalyst_summary}（投票共振 <span className="mono">{p.voter_support_count}/{p.total_active_voters}</span>）
                     </div>
                   </article>
-                ))}
+                  );
+                })}
               </div>
             )}
           </section>
@@ -250,33 +276,34 @@ export function NexusHubPage() {
             )}
           </section>
 
-          {/* 3. Active RAPTOR Real-Time Adjustments & Controlled gpt-6-luna Lane */}
-          <section className="card" aria-label="RAPTOR实时消息调权与受控大模型状态">
+          {/* 3. Active Real-Time News Adjustments & Controlled gpt-6-luna Lane */}
+          <section className="card" aria-label="盘中消息动态调权与大模型复核护栏">
             <SectionTitle
-              title="⚡ RAPTOR 实时消息面调权 & 受控大模型 (gpt-6-luna) 护栏"
-              hint="仅对已通过确定性验证的候选证券在 +-15% (1500 bps) 安全边界内执行消息面微调或风控收紧；受控模型仅允许 gpt-6-luna。"
+              title="⚡ 盘中突发消息动态加减分 & 大模型复核护栏"
+              hint="系统会自动核验多源快讯，在严格的风控幅度内（±15%）对相关个股微调优先级或收紧止损；大模型复核已锁定专用模型与每日次数上限。"
             />
             {d.active_realtime_adjustments.length === 0 ? (
-              <EmptyState>当前窗口暂无生效的 RAPTOR 实时调权事件，保持盘前正交基准排序。</EmptyState>
+              <EmptyState>当前暂无生效的突发消息加减分事件，继续按多战法基准得分排序。</EmptyState>
             ) : (
               <div className="nx-grid-2">
                 {d.active_realtime_adjustments.map((adj) => {
                   const dirMeta = DIRECTIVE_BADGE[adj.action_directive] ?? { label: adj.action_directive, tone: 'neutral' as const };
+                  const scopeCn = adj.target_scope === 'instrument' ? '个股' : adj.target_scope === 'sector' ? '板块' : '市场';
                   return (
                     <div key={adj.adjustment_id} className="nx-gauge-box">
                       <div className="nx-pick-head">
                         <div className="chips">
-                          <Badge tone="neutral">{adj.target_scope}</Badge>
+                          <Badge tone="neutral">{scopeCn}</Badge>
                           <b>{adj.target_key}</b>
                           <Badge tone={dirMeta.tone}>{dirMeta.label}</Badge>
                         </div>
                         <Badge tone={Number(adj.tilt_bps) > 0 ? 'good' : Number(adj.tilt_bps) < 0 ? 'bad' : 'neutral'}>
-                          {Number(adj.tilt_bps) > 0 && !String(adj.tilt_bps).startsWith('+') ? `+${adj.tilt_bps}` : adj.tilt_bps} bps
+                          {Number(adj.tilt_bps) > 0 && !String(adj.tilt_bps).startsWith('+') ? `+${adj.tilt_bps}` : adj.tilt_bps} 基点
                         </Badge>
                       </div>
                       <div className="small">{adj.summary}</div>
                       <div className="small muted">
-                        模型通道：<span className="mono">{adj.llm_model_used ?? '确定性规则引擎（未触发 LLM）'}</span> · 生效时间：{adj.available_at ? fmtTime(adj.available_at) : '即时'}
+                        复核方式：{adj.llm_model_used ? `大模型复核（${adj.llm_model_used}）` : '确定性规则引擎'} · 生效时间：{adj.available_at ? fmtTime(adj.available_at) : '即时'}
                       </div>
                     </div>
                   );
@@ -359,7 +386,7 @@ export function NexusHubPage() {
                 </Badge>
                 <Badge tone="neutral">限速 &lt;= {d.source_polling_status.host_rate_limit_rps} rps</Badge>
               </div>
-              <table className="table small">
+              <ScrollableTable className="table small" aria-label="信息源轮询状态">
                 <thead><tr><th>信息源</th><th>权威层级</th><th>运行 / 新鲜度</th><th>最近产出 · 容灾组</th></tr></thead>
                 <tbody>
                   {d.source_polling_status.sources.map((s) => (
@@ -382,7 +409,7 @@ export function NexusHubPage() {
                     </tr>
                   ))}
                 </tbody>
-              </table>
+              </ScrollableTable>
             </section>
           </div>
         </>

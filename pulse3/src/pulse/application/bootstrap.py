@@ -16,23 +16,27 @@ from psycopg.types.json import Jsonb
 
 from pulse import contracts
 
-SCHEMA_ID = "urn:pulse:contracts:v3"
+SCHEMA_ID = contracts.V3_ID
+
+
+def _register_schema(conn: psycopg.Connection, sid: str, version: str, policy: str) -> None:
+    doc = contracts.schema(sid)
+    canon = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    digest = hashlib.sha256(canon).hexdigest()
+    row = conn.execute("select schema_hash from core.contract_version where contract_id=%s and schema_version=%s",
+                       (sid, version)).fetchone()
+    if row is None:
+        conn.execute(
+            "insert into core.contract_version(contract_id, schema_version, schema_document, schema_hash,"
+            " compatibility_policy, created_at) values (%s,%s,%s,%s,%s,%s)",
+            (sid, version, Jsonb(doc), digest, policy, datetime.now(timezone.utc)))
+    elif (row["schema_hash"] if isinstance(row, dict) else row[0]) != digest:
+        raise RuntimeError(f"registered contract {sid} {version} differs from the shipped contract")
 
 
 def seed_registry(conn: psycopg.Connection) -> int:
-    doc = contracts.v3_schema()
-    canon = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    digest = hashlib.sha256(canon).hexdigest()
     with conn.transaction():
-        row = conn.execute("select schema_hash from core.contract_version where contract_id=%s and schema_version=%s",
-                           (SCHEMA_ID, contracts.CONTRACT_VERSION)).fetchone()
-        if row is None:
-            conn.execute(
-                "insert into core.contract_version(contract_id, schema_version, schema_document, schema_hash,"
-                " compatibility_policy, created_at) values (%s,%s,%s,%s,%s,%s)",
-                (SCHEMA_ID, contracts.CONTRACT_VERSION, Jsonb(doc), digest, "strict-v3", datetime.now(timezone.utc)))
-        elif (row["schema_hash"] if isinstance(row, dict) else row[0]) != digest:
-            raise RuntimeError("registered v3 contract differs from the shipped contract")
+        _register_schema(conn, SCHEMA_ID, contracts.CONTRACT_VERSION, "strict-v3")
         n = 0
         for op in contracts.api_bindings()["operations"]:
             conn.execute(
@@ -43,59 +47,25 @@ def seed_registry(conn: psycopg.Connection) -> int:
                  op["application_service"], ",".join(op.get("tables") or []) or "none", op.get("consistency") or "n/a"))
             n += 1
         n += _seed_extension(conn)
-        n += _seed_backfill(conn)
-    return n
-
-
-def _seed_backfill(conn: psycopg.Connection) -> int:
-    """Register each legacy-backfill contract file (docs/LEGACY_TRIAGE.md) as its own contract version."""
-    from pulse.contracts import _load, backfill_files
-
-    n = 0
-    for sid, name in sorted(backfill_files().items()):
-        doc = _load(name)
-        version = doc.get("x-contract-version", "1.0.0")
-        digest = hashlib.sha256(json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
-        row = conn.execute("select schema_hash from core.contract_version where contract_id=%s and schema_version=%s",
-                           (sid, version)).fetchone()
-        if row is None:
-            conn.execute(
-                "insert into core.contract_version(contract_id, schema_version, schema_document, schema_hash,"
-                " compatibility_policy, created_at) values (%s,%s,%s,%s,%s,%s)",
-                (sid, version, Jsonb(doc), digest, "additive-legacy-backfill", datetime.now(timezone.utc)))
-        elif (row["schema_hash"] if isinstance(row, dict) else row[0]) != digest:
-            raise RuntimeError(f"backfill contract {sid} {version} changed without a new version")
-        n += 1
+        for sid in sorted(contracts.backfill_files()):
+            version = contracts.schema(sid).get("x-contract-version", "1.0.0")
+            _register_schema(conn, sid, version, "additive-legacy-backfill")
+            n += 1
     return n
 
 
 def _seed_extension(conn: psycopg.Connection) -> int:
-    """Register the product-extension contract and its 41 operations (registration gate of the PEX cards)."""
-    import json as _json
-
-    from pulse.contracts import EXT_ID, _load
-
-    doc = _load("extension.schema.json")
-    version = doc["x-contract-version"]
-    digest = hashlib.sha256(_json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-                            .encode("utf-8")).hexdigest()
-    row = conn.execute("select schema_hash from core.contract_version where contract_id=%s and schema_version=%s",
-                       (EXT_ID, version)).fetchone()
-    if row is None:
-        conn.execute(
-            "insert into core.contract_version(contract_id, schema_version, schema_document, schema_hash,"
-            " compatibility_policy, created_at) values (%s,%s,%s,%s,%s,%s)",
-            (EXT_ID, version, Jsonb(doc), digest, "additive-extension-of-v3", datetime.now(timezone.utc)))
-    elif (row["schema_hash"] if isinstance(row, dict) else row[0]) != digest:
-        raise RuntimeError(f"extension contract {version} changed without a new version")
+    """Register the extension contract and its operation bindings."""
+    version = contracts.schema(contracts.EXT_ID)["x-contract-version"]
+    _register_schema(conn, contracts.EXT_ID, version, "additive-extension-of-v3")
     n = 0
-    for path, methods in _load("extension.openapi.json")["paths"].items():
+    for path, methods in contracts._load("extension.openapi.json")["paths"].items():
         for method, op in methods.items():
             conn.execute(
                 "insert into core.api_binding(operation_id, http_method, path_template, response_contract_id,"
                 " response_schema_version, application_service, read_model, freshness_policy_version)"
                 " values (%s,%s,%s,%s,%s,%s,%s,%s) on conflict (operation_id) do nothing",
-                (op["operationId"], method.upper(), path, EXT_ID, version, op["x-card"], op["x-operation-kind"],
+                (op["operationId"], method.upper(), path, contracts.EXT_ID, version, op["x-card"], op["x-operation-kind"],
                  "ext-v1"))
             n += 1
     return n

@@ -261,7 +261,7 @@ def test_historical_swiss_arena_ram_alphaprobe_and_voter_redline():
         "paper_kdd2026_alphaeval_rre": {d: sc for d in sorted(by_day) if (sc := score_kdd2026_ebm_interpretable(by_day[d]))},
     }
     cards = build_full_taxonomy_catalog()
-    assert len(cards) == 62
+    assert len(cards) == 66
     season = run_swiss_glicko_season(cards, rounds=4, panel=panel, signal_history=sig_hist)
     assert season["evaluation_basis"] == "empirical_backtest_gips_v1"
     assert season["sessions_evaluated"] >= 50
@@ -312,7 +312,7 @@ def test_tv_pro_vpvr_intraday_t_and_high_price_grid_guard():
 # 4. 11-Source Normalizer, 17 Seat Personas, 4-Session Guba & Controlled gpt-6-luna Guard
 # ---------------------------------------------------------------------------------------------------------
 def test_11_sources_normalizer_seats_guba_and_realtime_llm_guard():
-    assert len(CANONICAL_MATRIX) == 11
+    assert len(CANONICAL_MATRIX) == 13
     # Sentinel "0.000" -> None (never coerced to 0), Tencent lots*100, Eastmoney LHB CNY_10000 unit convert
     n_sina = normalize_record("sina", {"day": "2026-11-26", "open": "0.000", "high": "10.5", "low": "10.0", "close": "10.2", "volume": "100000", "amount": "--"})
     assert n_sina["quality_status"] == "partial" and n_sina["canonical"]["open_price_raw"] is None
@@ -543,7 +543,7 @@ def test_pg_nexus_rbac_pulse_api_workers_and_contracts_end_to_end(nexus_private_
         with conn.transaction():
             conn.execute("SET LOCAL ROLE pulse_api")
             hub_unseeded = nexus_service.get_hub_overview(conn)
-            assert hub_unseeded["arena_weight_source"] == "in_memory_prior_unseeded"
+            assert hub_unseeded["arena_weight_source"].startswith("in_memory_prior_unseeded")
             contracts.check("NexusHubOverview", hub_unseeded, contracts.backfill_id("nexus"))
             arena_unseeded = nexus_service.get_arena_overview(conn)
             assert arena_unseeded["evaluation_basis"] == "in_memory_prior_unseeded"
@@ -571,7 +571,7 @@ def test_pg_nexus_rbac_pulse_api_workers_and_contracts_end_to_end(nexus_private_
         assert w_rt["ok"] is True and w_rt["adjustments_written"] >= 1
 
         w_arena = nexus_worker.cmd_run_arena(conn, rounds=4, sessions=100, max_stocks=50)
-        assert w_arena["ok"] is True and w_arena["total_strategies"] == 62
+        assert w_arena["ok"] is True and w_arena["total_strategies"] == 66
         assert w_arena["evaluation_basis"] == "empirical_backtest_gips_v1"
 
         w_disc = nexus_worker.cmd_discover_strategies(conn, sessions=100, max_stocks=50)
@@ -660,7 +660,7 @@ def test_pg_nexus_rbac_pulse_api_workers_and_contracts_end_to_end(nexus_private_
             assert d_int["database_health"]["workbench_cache_rows"] >= 1
             assert d_int["database_health"]["realtime_adjustments_rows"] >= 1
             assert d_int["database_health"]["discovered_candidates_rows"] >= 1
-            assert len(d_int["source_normalization_matrix"]) == 11
+            assert len(d_int["source_normalization_matrix"]) == 13
 
             # Real forward_adjusted LakeStore read test
             lake = LakeStore(tmp_path / "lake")

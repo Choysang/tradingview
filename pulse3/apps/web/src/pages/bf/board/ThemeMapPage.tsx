@@ -13,6 +13,7 @@ import { ReleaseBar } from '../../../components/ReleaseBar';
 import { EmptyState, ErrorState, Loading, SectionTitle } from '../../../components/States';
 import { TAXONOMIES, horizonByKey } from '../../../config';
 import { useReleaseSelection } from '../../../hooks/useRelease';
+import { handleTabListKeyDown } from '../../../lib/a11y';
 import { boardOps, type ThemeMapNode } from './api';
 import { fmtPct, fmtYi } from './fmt';
 import { COLOR_FULL_PCT, changeColor, squarify } from './treemap';
@@ -61,9 +62,9 @@ export function ThemeMapPage() {
     <div className="page">
       <ReleaseBar rel={rel} displayedReleaseId={map.data?.meta.release_id} />
       <SectionTitle title="题材图谱" hint="面积 = 板块成交额（估算：股数×收盘价），颜色 = 板块成员平均涨跌幅（红涨绿跌）。点击方块进入板块页。" />
-      <div className="segmented" role="tablist" aria-label="板块分类">
+      <div className="segmented" role="tablist" aria-label="板块分类" onKeyDown={handleTabListKeyDown}>
         {TAXONOMIES.map((t) => (
-          <button key={t.id} role="tab" aria-selected={tax.id === t.id} className={tax.id === t.id ? 'on' : ''}
+          <button key={t.id} role="tab" aria-selected={tax.id === t.id} tabIndex={tax.id === t.id ? 0 : -1} className={tax.id === t.id ? 'on' : ''}
             onClick={() => setSp((p) => { const n = new URLSearchParams(p); n.set('tax', t.id); return n; }, { replace: true })}>{t.label}</button>
         ))}
       </div>
