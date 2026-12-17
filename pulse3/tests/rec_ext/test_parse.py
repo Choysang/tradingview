@@ -360,3 +360,32 @@ def test_cli_parser_accepts_the_documented_commands():
     assert a.cmd == "record" and a.until.hour == 15 and a.cffex_seconds == 300 and a.tencent_seconds == 60
     b = rec_ext._parser().parse_args(["once", "--dry"])
     assert b.cmd == "once" and b.dry and b.cffex_seconds == 60
+
+
+@pytest.mark.parametrize(
+    "command, disk_low, requests, rows, blocked, expected",
+    [
+        ("record", True, 0, 0, 0, 1),  # the disk guard stopped the very first poll
+        ("record", True, 3, 2, 0, 1),  # an incomplete day after a successful poll
+        ("once", True, 0, 0, 0, 1),
+        ("record", True, 1, 0, 1, 2),  # preserve the no-retry signal
+        ("record", False, 1, 0, 0, 3),
+        ("record", False, 0, 0, 0, 0),  # non-trading day
+        ("once", False, 1, 1, 0, 0),
+    ],
+)
+def test_recorder_exit_status(monkeypatch, command, disk_low, requests, rows, blocked, expected):
+    from unittest.mock import Mock
+
+    from pulse.workers import rec_ext
+
+    summary = R.Summary("ext", {"http_requests": requests, "rows_polled": rows, "hosts_blocked": blocked})
+    recorder = Mock(disk_low=disk_low)
+    recorder.run.return_value = summary
+    recorder.once.return_value = (summary, [])
+    monkeypatch.setattr(rec_ext.db, "connect", Mock())
+    monkeypatch.setattr(rec_ext.X, "ExtFetcher", Mock())
+    monkeypatch.setattr(rec_ext, "LakeStore", Mock())
+    monkeypatch.setattr(rec_ext, "LiveService", Mock())
+    monkeypatch.setattr(rec_ext, "ExtRecorder", Mock(return_value=recorder))
+    assert rec_ext.run([command, "--date", DAY.isoformat()]) == expected

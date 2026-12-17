@@ -9,7 +9,8 @@ NOT scheduled before the M6 cutover: the old system records the same session mea
 the server IP (``deploy/windows/run_ext_record.ps1`` exists, unregistered). ``record`` publishes into the dataset ``ext_quote_snapshots`` (the one
 ``legacy-ext`` fills today), so run it INSTEAD of ``legacy-ext`` for a day, never both. ``once`` publishes kind "once" rows into the day's dataset
 unless ``--dry`` (prints the parsed rows, publishes nothing).
-Exit codes: 0 ok, 1 failure, 2 a host was closed for the run (it refused us, or 20 polls in a row failed; the others were recorded), 3 nothing could be reached.
+Exit codes: 0 ok, 1 failure (including a low-disk stop), 2 a host was closed for the run (it refused us, or 20 polls in a row failed;
+the others were recorded), 3 nothing could be reached.
 Environment: ``PULSE_DSN``, ``PULSE_LAKE``.
 """
 from __future__ import annotations
@@ -69,6 +70,8 @@ def run(argv: list[str] | None = None) -> int:
         print(s.render())
         if s.counts.get("hosts_blocked"):
             return 2
+        if rec.disk_low:
+            return 1
         if s.counts.get("http_requests") and not s.counts.get("rows_polled"):
             return 3
         return 0
