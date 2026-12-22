@@ -68,7 +68,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--chunk-boards", type=int, default=25)
     p.add_argument("--limit", type=int, default=None, help="smoke test: first N boards only, nothing is published")
     p = sub.add_parser("listings", help="listing dates, dataset instrument_listing_native")
-    p.add_argument("--min-rows", type=int, default=L.MIN_ROWS)
+    p.add_argument("--source", choices=("exchanges", "hithink"), default="exchanges")
+    p.add_argument("--min-rows", type=int, default=None)
     p = sub.add_parser("register-native", help="native instrument register: new listings, short-name / risk-warning versions and the cap snapshot from pulse3's own datasets")
     p.add_argument("--no-caps", action="store_true", help="register only; do not publish the cap snapshot")
     p.add_argument("--force", action="store_true", help="run although PULSE_REFDATA_SOURCE is not native (the legacy import registers the instruments then)")
@@ -137,7 +138,10 @@ def run(argv: list[str] | None = None) -> int:
         elif a.cmd == "boards":
             print(rs.boards(M.SinaRefAdapter(client), chunk_boards=a.chunk_boards, limit=a.limit).render())
         elif a.cmd == "listings":
-            print(rs.listings(L.ListingAdapter(client), min_rows=a.min_rows).render())
+            if a.source == "hithink":
+                print(rs.listings_from_hithink(min_rows=a.min_rows or 4000).render())
+            else:
+                print(rs.listings(L.ListingAdapter(client), min_rows=a.min_rows or L.MIN_ROWS).render())
         elif a.cmd == "register-native":
             from pulse.application import bindings as B
             from pulse.application import native_register as NR
@@ -158,7 +162,7 @@ def run(argv: list[str] | None = None) -> int:
     except SourceBlocked as exc:
         if getattr(exc, "summary", None) is not None:
             print(exc.summary.render())
-        print(f"BLOCKED: {exc}; stopped immediately, fetched work was published, health marked unavailable (circuit OPEN)", file=sys.stderr)
+        print(f"BLOCKED: {exc}; stopped immediately, check the last READY manifest for coverage", file=sys.stderr)
         print(f"http_requests: {client.requests_made}", file=sys.stderr)
         return 2
     except TransportFailure as exc:

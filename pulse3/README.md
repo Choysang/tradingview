@@ -57,7 +57,22 @@ uv run python -m pulse.workers.hithink sync-financials --period quarterly --limi
 
 密钥读取顺序：`PULSE_HITHINK_KEY_FILE`（服务器 `C:\pulse3\secrets\hithink.key`，通过 `deploy/windows/set_hithink_key.ps1` 写入）→ `HITHINK_FINANCE_API_KEY` → 用户级 `%APPDATA%\hithink-finance\credentials.env`。停用开关为 `PULSE_HITHINK_OFF_FILE`（服务器 `C:\pulse3\switches\hithink.off`）。全链路遵循 `<= 1 req/s` 限速与首次 `429/4001` 熔断。
 
+同花顺命令行任务共用 `PULSE_HITHINK_LEDGER`，按北京时间每天最多预留 `PULSE_HITHINK_DAILY_CAP` 次请求，默认 600 次。签名下载、跳转也计入。首次阻断后同日后续进程停止请求。先用不带 `--ping` 的 `status` 核查覆盖日期和上次归档，再选择恢复方式。
+
+- 已归档的日线和复权事件可通过 `uv run python -m pulse.workers.hithink restore-dumps --bars-sha256 <日线哈希> --adj-sha256 <复权事件哈希>` 离线合并。恢复与日常同步应错开执行。合并按代码和交易日去重，冲突以本次导入为准，保留最近一次历史导入的摘要。历史包的导入时间不能倒填为历史决策时点。
+- `backfill-history --before YYYY-MM-DD --max-days N` 仅处理截至指定日之前的历史交易日，按最近日期优先。逐日保存进度，出现异常时核查已归档结果再处理。不要用历史收盘数据代替实时采样。
+- 仅补全空白交易日时增加 `--verified`，每批 1 至 40 日。先检查原始日线和 5 GiB 磁盘余量，再分批暂存，核对涨跌停和炸板池价格、覆盖日期和原表完整性后才发布。中断会保留 `hithink/backfill-pending.jsonl` 及已归档原文，核对回执前不得重发。Windows 的 `run_hithink.ps1 -Mode recovery -Before YYYY-MM-DD -MaxDays 40` 最多使用共享账本当天前 350 次请求，遵守已有更低上限。可用 `switches/hithink_backfill.off` 单独暂停下一批。
+- 周任务使用 `uv run python -m pulse.workers.refdata listings --source hithink` 从本地生成上市清单，要求同一快照、沪深两市覆盖且不超过 7 天。旧接口收到阻断时停止，不自动转向其他网络源。
+
+## Windows 存储维护
+
+`uv run python -m pulse.workers.storage` 只查看目录统计。部署脚本会注册缺少的维护任务，保留已有排程。默认每日 04:10 低优先级压缩超过 24 小时的原始文本，跳过已由 WOF 管理或物理占用已低于原长度一半的文件，按实际占用差额计量，只处理 16 KiB 到 1 MiB 的内容寻址文件，每次最多 20 分钟、30,000 个文件。压缩前后校验 SHA-256、文件身份和修改时间。正常日按上次时间窗口推进，每 30 天重新核查一次全库。周日 03:00 运行湖库垃圾回收和数据库维护。创建 `switches/maintenance.off` 可暂停下一次运行。
+
+巡检在可用空间低于 10 GiB 或预计不足 7 天触及 5 GiB 预留线时提醒。预测基于最近一周的净可用空间变化，至少需要跨两天的观测。原始证据和已发布快照持续累积，需根据净增长安排扩容或独立归档。
+
 ## 模型调用额度
+
+Gemini 4 Neon 使用 `gemini-4-neon` 和默认 `xhigh`。Windows 下可用 `switches/gemini.off` 停用。能读取凭据只代表配置有效，收到 HTTP 402 后须核对服务商的计费和额度。
 
 实时新闻研判需启用 `PULSE_NEXUS_LLM_SWITCH` 并配置可写的 `PULSE_NEXUS_LLM_LEDGER`。选股复核使用 `PULSE_LLM_SCREENER_SWITCH_FILE` 或密钥文件同目录的 `llm_screener.enabled`，额度由 `PULSE_LLM_SCREENER_DAILY_CAP` 控制，设为 0 会停止调用。API 与 CLI 应共享同一账本路径。每次发送前先锁定并记录用量，账本损坏时停止付费调用并报告错误。
 

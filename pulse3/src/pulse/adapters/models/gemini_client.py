@@ -255,6 +255,15 @@ class GeminiClient:
     ) -> Reply:
         del service_tier
         require_allowed(model)
+        try:
+            endpoint = httpx.URL(self._base_url)
+        except httpx.InvalidURL:
+            raise CallFailed("invalid_gemini_endpoint") from None
+        if endpoint.scheme != "https" or not endpoint.host or endpoint.userinfo or endpoint.query or endpoint.fragment:
+            raise CallFailed("invalid_gemini_endpoint")
+        switch = os.environ.get("PULSE_GEMINI_OFF_FILE")
+        if switch and Path(switch).exists():
+            raise CallStop("switch_off")
         gen_cfg: dict = {
             "thinkingConfig": {"thinkingLevel": normalize_thinking_level(effort)},
         }

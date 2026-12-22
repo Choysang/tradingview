@@ -239,13 +239,18 @@ def _collect_live_checks(
         free_gb = host_metrics.get("disk_free_gb")
         recent_502 = int(host_metrics.get("recent_502_count") or 0)
         h_status = "ok"
-        if (free_gb is not None and float(free_gb) < 5.0) or recent_502 >= 5:
+        days = host_metrics.get("days_to_reserve")
+        low_space = (free_gb is not None and float(free_gb) < 10.0) or (days is not None and days < 7)
+        if low_space or recent_502 >= 5:
             h_status = "warn"
+        if low_space:
+            recommendations.append("磁盘空间预警，请核对冷数据压缩任务并安排扩容，至少预留 5 GiB 用于行情录制")
+        forecast = "" if days is None else f" · 按近期净增长估计距 5 GiB 预留线约 {days} 天"
         checks.append({
             "check_id": "host_health",
             "label": "服务器磁盘与网页访问稳定度",
             "status": h_status,
-            "detail": f"服务器剩余硬盘空间 {free_gb if free_gb is not None else '—'} GB · 近30分钟网页断连次数 {recent_502} 次",
+            "detail": f"服务器剩余硬盘空间 {free_gb if free_gb is not None else '—'} GiB{forecast} · 近30分钟网页断连次数 {recent_502} 次",
         })
 
     has_fail = any(c["status"] == "fail" for c in checks)
@@ -579,12 +584,14 @@ def run_patrol(
                     "   AND h.source_schema_version = e.source_schema_version"
                     "   AND h.mapping_version = e.mapping_version"
                     "   AND e.enabled = false"
+                    "   AND COALESCE(h.last_error_code, '') NOT LIKE 'blocked%'"
                     "   AND (h.runtime_state <> 'healthy' OR h.freshness_state = 'stale')"
                     " RETURNING h.source_id"
                 ).fetchall()
                 pruned_superseded = conn.execute(
                     "DELETE FROM ingest.source_health h"
                     " WHERE (h.runtime_state <> 'healthy' OR h.freshness_state = 'stale')"
+                    "   AND COALESCE(h.last_error_code, '') NOT LIKE 'blocked%'"
                     "   AND EXISTS ("
                     "     SELECT 1 FROM ingest.source_health ok"
                     "     WHERE ok.source_id = h.source_id AND ok.endpoint_id = h.endpoint_id"

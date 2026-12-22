@@ -33,7 +33,9 @@ import ipaddress
 import json
 import logging
 import os
+import sqlite3
 import sys
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -141,7 +143,8 @@ class HithinkApiError(RuntimeError):
     """Structured business error from Tonghuashun API envelope (code != 0)."""
 
     def __init__(self, code: int, message: str, request_id: str | None = None):
-        super().__init__(f"hithink code={code} request_id={request_id or '-'}: {message}")
+        # Upstream free text and request ids can echo credentials. Keep them out of logs and reports.
+        super().__init__(f"hithink code={code}")
         self.code = code
         self.api_message = message
         self.request_id = request_id
@@ -322,6 +325,40 @@ class DumpDownload:
     sanitized_object_url: str
 
 
+class BudgetedClient(RateLimitedClient):
+    """Share the daily reservation count and first block across all scheduled HiThink workers."""
+
+    def __init__(self, ledger: Path, *, daily_cap: int, off_file: Path, **kwargs):
+        self.ledger, self.daily_cap, self.off_file = ledger, daily_cap, off_file
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        super().__init__(**kwargs)
+
+    def _update(self, *, block: bool) -> None:
+        day = self._now().astimezone(CST).date().isoformat()
+        with closing(sqlite3.connect(self.ledger, timeout=10)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS usage(day TEXT PRIMARY KEY, calls INTEGER, blocked INTEGER)")
+            db.execute("INSERT OR IGNORE INTO usage VALUES (?, 0, 0)", (day,))
+            if block:
+                db.execute("UPDATE usage SET blocked=1 WHERE day=?", (day,))
+                return
+            calls, stopped = db.execute("SELECT calls, blocked FROM usage WHERE day=?", (day,)).fetchone()
+            if stopped or calls >= self.daily_cap or self.off_file.exists():
+                reason = "blocked_today" if stopped else "daily_cap" if calls >= self.daily_cap else "switch_off"
+                raise SourceBlocked(f"hithink_{reason}")
+            db.execute("UPDATE usage SET calls=calls+1 WHERE day=?", (day,))
+
+    def before_request(self, url: str) -> None:
+        if self.circuit_open:
+            raise SourceBlocked(f"circuit_open:{self.block_reason}")
+        self._update(block=False)
+        super().before_request(url)
+
+    def trip_circuit(self, reason: str) -> None:
+        super().trip_circuit(reason)
+        self._update(block=True)
+
+
 class HithinkAdapter:
     """Stateful, rate-limited adapter over ``https://fuyao.aicubes.cn``.
 
@@ -341,6 +378,7 @@ class HithinkAdapter:
         trust_env: bool | None = None,
         transport: httpx.BaseTransport | None = None,
         dump_transport: httpx.BaseTransport | None = None,
+        ledger: Path | None = None,
     ):
         self._api_key = _validate_key(api_key) if api_key is not None else read_key(path=key_file)
         self._base = (base or base_url()).rstrip("/")
@@ -349,12 +387,14 @@ class HithinkAdapter:
             raise ValueError("HiThink API base must be an HTTPS URL without credentials, query or fragment")
         eff_trust_env = trust_env_setting() if trust_env is None else trust_env
         self._owns_client = client is None
-        self.client = client or RateLimitedClient(
-            min_interval_seconds=min_interval_seconds,
-            transport=transport,
-            timeout=timeout,
-            trust_env=eff_trust_env,
-        )
+        if client is None and ledger is not None:
+            client = BudgetedClient(
+                ledger, daily_cap=int(os.environ.get("PULSE_HITHINK_DAILY_CAP", "600")),
+                off_file=Path(os.environ.get(ENV_SWITCH_OFF_FILE) or ledger.with_name("hithink.off")),
+                min_interval_seconds=min_interval_seconds, transport=transport, timeout=timeout, trust_env=eff_trust_env,
+            )
+        self.client = client or RateLimitedClient(min_interval_seconds=min_interval_seconds, transport=transport,
+                                                   timeout=timeout, trust_env=eff_trust_env)
         self._dump_client = httpx.Client(
             transport=dump_transport if dump_transport is not None else transport,
             timeout=dump_timeout,
@@ -406,7 +446,7 @@ class HithinkAdapter:
             return cap, env.get("data"), req_id
         if code == 4001:
             self.client.trip_circuit("hithink_code_4001")
-            raise SourceBlocked(f"hithink_rate_limited_4001 request_id={req_id or '-'}", 429)
+            raise SourceBlocked("hithink_rate_limited_4001", 429)
         if code in (2001, 2002, 2003, 2004):
             raise HithinkAuthError(code, msg, req_id)
         if code in (3002, 4040):
@@ -414,7 +454,7 @@ class HithinkAdapter:
         if code in (1001, 1002, 1003, 1004, 3001, 3004):
             raise HithinkRequestError(code, msg, req_id)
         if code >= 5000:
-            raise TransportFailure(f"hithink_{code} request_id={req_id or '-'}: {msg}", 502)
+            raise TransportFailure(f"hithink_{code}", 502)
         raise HithinkApiError(code, msg, req_id)
 
     # ── 1. Market Dumps (Full-Market Parquet) ───────────────────────────────

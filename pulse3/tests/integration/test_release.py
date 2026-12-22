@@ -53,7 +53,7 @@ def test_three_horizons_with_explicit_versioned_targets_and_contract_valid_ranki
     assert {x["horizon_id"] for x in runs} == {"5td", "20td", "60td"}
     for x in runs:
         assert x["forecast_target"].endswith("_v1") and x["horizon_id"] in x["forecast_target"]
-        assert x["ranking_policy_version"] == f"baseline-explainable-{x['horizon_id']}-v1"
+        assert x["ranking_policy_version"] == f"baseline-explainable-{x['horizon_id']}-v2"
         wire = decision_repo.load_ranking_wire(conn, x["ranking_id"])
         contracts.check("Ranking", wire)
         ranks = [e["alpha_rank"] for e in wire["entries"]]

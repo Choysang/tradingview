@@ -242,6 +242,15 @@ def save_health(conn: psycopg.Connection, spec: EndpointSpec, partition_key: str
         ))
 
 
+def endpoint_enabled(conn: psycopg.Connection, spec: EndpointSpec) -> bool:
+    """Endpoint policy also applies to brand new partitions that have no health record yet."""
+    row = conn.execute(
+        "SELECT enabled FROM core.source_endpoint WHERE source_id=%s AND endpoint_id=%s"
+        " AND source_schema_version=%s AND mapping_version=%s", spec.key,
+    ).fetchone()
+    return bool(row["enabled"]) if row else spec.enabled
+
+
 def load_health(conn: psycopg.Connection, spec: EndpointSpec, partition_key: str) -> HealthState:
     row = conn.execute(
         "SELECT h.*, e.enabled FROM ingest.source_health h JOIN core.source_endpoint e USING (source_id, endpoint_id,"

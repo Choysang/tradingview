@@ -7,11 +7,22 @@ $ErrorActionPreference = 'Stop'
 # Native tools (uv, pg_restore) write progress to stderr; PS 5.1 would turn that into a terminating error.
 function Native([scriptblock]$b) { $ErrorActionPreference = 'Continue'; & $b 2>&1 | ForEach-Object { "$_" }; return $LASTEXITCODE }
 . C:\pulse3\pulse3_env.ps1
+if ($Round -notmatch '^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$') { throw 'Invalid deployment round' }
 $in = "$root\incoming\$Round"
 $bk = "$root\backup\$Round"
+foreach ($dir in @($root, "$root\backup", "$root\incoming", $in, "$root\app")) {
+    if ((Test-Path -LiteralPath $dir) -and ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Deployment paths must be local directories without junctions'
+    }
+}
+if (-not (Test-Path -LiteralPath "$in\app.zip" -PathType Leaf)) { throw 'Missing deployment archive' }
 if (Test-Path $bk) { throw "backup $bk exists; choose a new round name" }
 New-Item -ItemType Directory -Force $bk | Out-Null
-if (Test-Path "$root\app") { Copy-Item "$root\app" "$bk\app" -Recurse -Exclude '.venv' }
+if (Test-Path -LiteralPath "$root\app") {
+    # Copy-Item -Recurse -Exclude can descend into excluded directories in Windows PowerShell.
+    & robocopy.exe "$root\app" "$bk\app" /E /XJ /R:1 /W:1 /XD .venv __pycache__ .pytest_cache .ruff_cache node_modules /NFL /NDL /NJH /NJS
+    if ($LASTEXITCODE -ge 8 -or (Test-Path -LiteralPath "$bk\app\.venv")) { throw 'Incomplete app backup' }
+}
 
 $resumeRecorders = @()
 foreach ($rec in @('Pulse3NewsRecord','Pulse3IntradayRecord','Pulse3ExtRecord')) {
@@ -59,6 +70,8 @@ if ($rc[-1] -ne 0) { throw "ledger import failed" }
 Remove-Item Env:PGPASSWORD
 
 Copy-Item "$root\app\deploy\windows\deploy_app.ps1", "$root\app\deploy\windows\run_api.ps1", "$root\app\deploy\windows\run_daily.ps1", "$root\app\deploy\windows\run_intraday_import.ps1", "$root\app\deploy\windows\run_news_import.ps1", "$root\app\deploy\windows\run_fwdlog.ps1", "$root\app\deploy\windows\run_e101_plan.ps1", "$root\app\deploy\windows\run_jobs.ps1", "$root\app\deploy\windows\run_tape.ps1", "$root\app\deploy\windows\run_weekly.ps1", "$root\app\deploy\windows\set_openai_key.ps1", "$root\app\deploy\windows\set_gemini_key.ps1", "$root\app\deploy\windows\set_hithink_key.ps1", "$root\app\deploy\windows\cutover.ps1", "$root\app\deploy\windows\run_intraday_record.ps1", "$root\app\deploy\windows\run_ext_record.ps1", "$root\app\deploy\windows\run_news_record.ps1", "$root\app\deploy\windows\run_refdata.ps1", "$root\app\deploy\windows\run_hithink.ps1", "$root\app\deploy\windows\run_sync_jobs.ps1", "$root\app\deploy\windows\refdata_switch.ps1", "$root\app\deploy\windows\retire_legacy.ps1", "$root\app\deploy\windows\run_nexus_intel.ps1", "$root\app\deploy\windows\run_patrol.ps1", "$root\app\deploy\windows\run_all_a_market.ps1", "$root\app\deploy\windows\pulse3_env.ps1" $root -Force
+Copy-Item -LiteralPath "$root\app\deploy\windows\run_maintenance.ps1" -Destination $root -Force
+& "$root\app\deploy\windows\install_maintenance.ps1"
 $ps = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
 if (-not (Get-ScheduledTask -TaskName Pulse3Api -ErrorAction SilentlyContinue)) {
     $a = New-ScheduledTaskAction -Execute $ps -Argument "-NoProfile -ExecutionPolicy Bypass -File $root\run_api.ps1"

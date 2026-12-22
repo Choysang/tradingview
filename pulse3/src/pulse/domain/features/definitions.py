@@ -121,6 +121,20 @@ def _defs() -> dict[str, FeatureDefinition]:
                           lambda s, p: {"limit_streak": ind.limit_streak(s.close, p["limit_pct"])}, lambda p: 1, ind.limit_streak))
     add(FeatureDefinition("limit_count", "v1", {"limit_pct": 10, "n": 250}, ("limit_count",),
                           lambda s, p: {"limit_count": ind.limit_count(s.close, p["limit_pct"], p["n"])}, lambda p: p["n"], ind.limit_count))
+
+    # ---- E102 evolved baseline-v2 shared OHLCV kernels (strict PIT, zero lookahead) ----
+    add(FeatureDefinition("tug_of_war", "v1", {"n": 20}, ("tug_of_war",),
+                          lambda s, p: {"tug_of_war": ind.tug_of_war(s.open, s.close, p["n"])},
+                          lambda p: p["n"], ind.tug_of_war))
+    add(FeatureDefinition("smooth_trend", "v1", {"n": 60}, ("smooth_trend",),
+                          lambda s, p: {"smooth_trend": ind.smooth_trend(s.close, p["n"])},
+                          lambda p: p["n"], ind.smooth_trend, ("roc", "ret_std")))
+    add(FeatureDefinition("log_amount_avg", "v1", {"n": 20}, ("log_amount_avg",),
+                          lambda s, p: {"log_amount_avg": ind.log_amount_avg(s.close, s.volume, p["n"])},
+                          lambda p: p["n"] - 1, ind.log_amount_avg, ("ma",)))
+    add(FeatureDefinition("chase_excess", "v1", {"n": 5, "threshold": 0.05}, ("chase_excess",),
+                          lambda s, p: {"chase_excess": ind.chase_excess(s.close, p["n"], p["threshold"])},
+                          lambda p: p["n"], ind.chase_excess, ("roc",)))
     return d
 
 

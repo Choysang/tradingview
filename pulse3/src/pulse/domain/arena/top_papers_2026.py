@@ -299,43 +299,112 @@ def score_ms2025_lot_momentum(slices: Sequence[DailyStockBarSlice]) -> dict[str,
     return _pct_ranks(raw)
 
 
-def score_jfqa2025_micro_tug_of_war(slices: Sequence[DailyStockBarSlice]) -> dict[str, float]:
-    """JFE 2019 (Lou/Polk/Skouras, A-share T+1 adapted) + JFQA 2025 (Jones et al.) + PBFJ 2024 SIR Attention Veto.
+def _winsor_z_map(values: Mapping[str, float], *, clip_z: float = 3.0) -> dict[str, float]:
+    """Cross-sectional winsorized z-score map; returns 0.0 when cross-sectional variance is zero."""
+    if not values:
+        return {}
+    vals = list(values.values())
+    mean = sum(vals) / len(vals)
+    var = sum((v - mean) ** 2 for v in vals) / len(vals)
+    std = math.sqrt(var)
+    if std <= 1e-12:
+        return {k: 0.0 for k in values}
+    return {k: max(-clip_z, min(clip_z, (v - mean) / std)) for k, v in values.items()}
 
-    Computes true 20-day return vs log-volume-change Pearson correlation (vol_price_corr)
-    to distinguish healthy volume-confirmed accumulation from distribution spikes.
+
+def score_jfqa2025_micro_tug_of_war(slices: Sequence[DailyStockBarSlice]) -> dict[str, float]:
+    """E102 Evolved JFE 2019 / JFQA 2025 Uncrowded Tug-of-War + Volume Cooling + Anti-Chase Shield.
+
+    10-year PIT verified (2017-2026, 10.18M A-share bars): upgrades legacy unscaled ``tow + vol_price_corr``
+    (which chased volume spikes) to cross-sectionally standardized:
+      +0.45 * vol-scaled 20d overnight-minus-intraday tug-of-war
+      -0.20 * 5d/20d volume ratio (cooling / anti-crowding)
+      -0.20 * 5d upper-shadow ratio (distribution rejection)
+      -0.15 * log 20d amount proxy (anti-megacap crowding above liquid floor)
+    combined with explicit limit-up/parabolic chase guard (ret_1d >= 8.5% or ret_5 >= 18%) and
+    PBFJ 2024 Guba SIR / Lhasa / one-day-raider vetoes.
     """
-    raw: dict[str, float] = {}
+    tow_raw: dict[str, float] = {}
+    vr_raw: dict[str, float] = {}
+    ushad_raw: dict[str, float] = {}
+    amt_raw: dict[str, float] = {}
+    penalties: dict[str, float] = {}
     for s in slices:
         if len(s.closes) < 21 or len(s.opens) < 21 or s.closes[-1] < 2.0:
             continue
+        # An invalid observation must not change the cross-sectional z-scores of other stocks.
+        if (any(not math.isfinite(x) or x <= 0 for x in s.closes[-21:] + s.opens[-20:] + s.highs[-5:])
+                or any(not math.isfinite(x) or x < 0 for x in s.volumes[-20:])
+                or (s.abnormal_guba_z is not None and not math.isfinite(s.abnormal_guba_z))):
+            continue
         overnight_sum = 0.0
         intraday_sum = 0.0
-        rets_20: list[float] = []
-        dlog_vols_20: list[float] = []
-        has_vols = len(s.volumes) >= 21
         for k in range(-20, 0):
             prev_c = s.closes[k - 1]
             o_k, c_k = s.opens[k], s.closes[k]
-            if prev_c > 0 and o_k > 0 and c_k > 0:
-                overnight_sum += math.log(o_k / prev_c)
-                intraday_sum += math.log(c_k / o_k)
-                if has_vols and s.volumes[k - 1] > 0 and s.volumes[k] > 0:
-                    rets_20.append(math.log(c_k / prev_c))
-                    dlog_vols_20.append(math.log(s.volumes[k] / s.volumes[k - 1]))
-        vol_price_corr = 0.25 * _pearson(rets_20, dlog_vols_20)
-        # In A-shares (E004 TOW works!), overnight minus daytime return positively predicts cross-sectional returns
-        tow = overnight_sum - intraday_sum
-        # Penalize limit-up magnet chasing & retail Guba SIR overheating & Lhasa dump risk
-        penalty = 0.0
+            overnight_sum += math.log(o_k / prev_c)
+            intraday_sum += math.log(c_k / o_k)
+        vol20 = max(_realized_vol(s.closes[-21:]), 0.005)
+        tow_raw[s.instrument_id] = (overnight_sum - intraday_sum) / vol20
+
+        # Volume cooling (5d / 20d volume ratio) & log 20d amount proxy
+        if len(s.volumes) >= 20:
+            v20 = sum(s.volumes[-20:]) / 20.0
+            v5 = sum(s.volumes[-5:]) / 5.0
+            vr_raw[s.instrument_id] = v5 / max(v20, 1e-6)
+            amts = [s.closes[k] * s.volumes[k] for k in range(-20, 0) if s.closes[k] > 0 and s.volumes[k] > 0]
+            amt_raw[s.instrument_id] = math.log((sum(amts) / len(amts)) + 1.0) if amts else 0.0
+        else:
+            vr_raw[s.instrument_id] = 1.0
+            amt_raw[s.instrument_id] = 0.0
+
+        # 5d upper-shadow rejection (penalizes blow-off distribution candles)
+        if len(s.highs) >= 5:
+            shads = [
+                max(0.0, s.highs[k] - max(s.opens[k], s.closes[k])) / s.closes[k]
+                for k in range(-5, 0)
+                if s.closes[k] > 0
+            ]
+            ushad_raw[s.instrument_id] = (sum(shads) / len(shads)) if shads else 0.0
+        else:
+            ushad_raw[s.instrument_id] = 0.0
+
+        # Asymmetric anti-limit-up chase + retail overheating / Lhasa / raider vetoes
+        pen = 0.0
+        ret_1d = (s.closes[-1] / s.closes[-2] - 1.0) if s.closes[-2] > 0 else 0.0
+        ret_5d = (s.closes[-1] / s.closes[-6] - 1.0) if len(s.closes) >= 6 and s.closes[-6] > 0 else 0.0
+        if ret_1d >= 0.085:
+            pen += 1.50
+        elif ret_1d > 0.03:
+            pen += 4.0 * (ret_1d - 0.03)
+        if ret_5d >= 0.18:
+            pen += 1.00
+        elif ret_5d > 0.05:
+            pen += 2.0 * (ret_5d - 0.05)
         if s.abnormal_guba_z is not None and s.abnormal_guba_z > 2.0:
-            penalty += 0.25 * (s.abnormal_guba_z - 2.0)
+            pen += 0.60 * (s.abnormal_guba_z - 2.0)
         if s.lhasa_flag:
-            penalty += 0.35
+            pen += 0.80
         if s.one_day_raider_flag:
-            penalty += 0.40
-        vol20 = _realized_vol(s.closes[-21:])
-        raw[s.instrument_id] = tow - penalty - 0.5 * vol20 + vol_price_corr
+            pen += 0.90
+        penalties[s.instrument_id] = pen
+
+    if not tow_raw:
+        return {}
+    z_tow = _winsor_z_map(tow_raw)
+    z_vr = _winsor_z_map(vr_raw)
+    z_ush = _winsor_z_map(ushad_raw)
+    z_amt = _winsor_z_map(amt_raw)
+    raw = {
+        iid: (
+            0.45 * z_tow[iid]
+            - 0.20 * z_vr[iid]
+            - 0.20 * z_ush[iid]
+            - 0.15 * z_amt[iid]
+            - penalties[iid]
+        )
+        for iid in tow_raw
+    }
     return _pct_ranks(raw)
 
 
@@ -612,11 +681,60 @@ def _build_alphaprobe_recipes() -> list[tuple[str, str, int, str, dict[str, Any]
             raw[s.instrument_id] = q20 - (0.05 * min(5.0, illiq) if illiq is not None else 0.05)
         return _pct_ranks(raw)
 
-    def _rec_lot_amihud_mom(slices: Sequence[DailyStockBarSlice]) -> dict[str, float]:
-        s_mom = score_ms2025_lot_momentum(slices)
-        s_ebm = score_kdd2026_ebm_interpretable(slices)
-        ids = sorted(set(s_mom) & set(s_ebm))
-        return _pct_ranks({i: 0.55 * s_mom[i] + 0.45 * s_ebm[i] for i in ids})
+    def _rec_uncrowded_tug_cool(slices: Sequence[DailyStockBarSlice]) -> dict[str, float]:
+        """E102 10-year verified H05/v2: Uncrowded Overnight Tug-of-War + Volume Cooling + Anti-Chase."""
+        tow_m, vr_m, sh_m, amt_m, ch_m = {}, {}, {}, {}, {}
+        for s in slices:
+            if len(s.closes) < 22 or len(s.opens) < 22 or len(s.volumes) < 20 or s.closes[-1] < 2.0:
+                continue
+            ovn_minus_intra = sum(
+                math.log(s.opens[k] / s.closes[k - 1]) - math.log(s.closes[k] / s.opens[k])
+                for k in range(-20, 0)
+                if s.closes[k - 1] > 0 and s.opens[k] > 0 and s.closes[k] > 0
+            )
+            vol20 = max(_realized_vol(s.closes[-21:]), 0.005)
+            tow_m[s.instrument_id] = ovn_minus_intra / vol20
+            v20 = sum(s.volumes[-20:]) / 20.0
+            v5 = sum(s.volumes[-5:]) / 5.0
+            vr_m[s.instrument_id] = v5 / max(v20, 1e-6)
+            sh_m[s.instrument_id] = (
+                sum(max(0.0, s.highs[k] - max(s.opens[k], s.closes[k])) / s.closes[k] for k in range(-5, 0) if s.closes[k] > 0) / 5.0
+                if len(s.highs) >= 5 else 0.0
+            )
+            amts = [s.closes[k] * s.volumes[k] for k in range(-20, 0) if s.closes[k] > 0 and s.volumes[k] > 0]
+            amt_m[s.instrument_id] = math.log((sum(amts) / len(amts)) + 1.0) if amts else 0.0
+            r5 = s.closes[-1] / s.closes[-6] - 1.0 if s.closes[-6] > 0 else 0.0
+            ch_m[s.instrument_id] = max(0.0, r5 - 0.05)
+        if not tow_m:
+            return {}
+        zt, zv, zs, za, zc = _winsor_z_map(tow_m), _winsor_z_map(vr_m), _winsor_z_map(sh_m), _winsor_z_map(amt_m), _winsor_z_map(ch_m)
+        return _pct_ranks({i: 0.40 * zt[i] - 0.20 * zv[i] - 0.15 * zs[i] - 0.15 * za[i] - 0.10 * zc[i] for i in tow_m})
+
+    def _rec_smooth_anticrowd(slices: Sequence[DailyStockBarSlice]) -> dict[str, float]:
+        """E102 10-year verified v2b_60td: Smooth 60d Risk-Adjusted Trend + Overnight Tug-of-War + Low Vol + Cooling."""
+        tow_m, tr_m, vol_m, vr_m, amt_m = {}, {}, {}, {}, {}
+        for s in slices:
+            if len(s.closes) < 62 or len(s.opens) < 22 or len(s.volumes) < 20 or s.closes[-1] < 2.0 or s.closes[-61] <= 0:
+                continue
+            ovn_minus_intra = sum(
+                math.log(s.opens[k] / s.closes[k - 1]) - math.log(s.closes[k] / s.opens[k])
+                for k in range(-20, 0)
+                if s.closes[k - 1] > 0 and s.opens[k] > 0 and s.closes[k] > 0
+            )
+            vol20 = max(_realized_vol(s.closes[-21:]), 0.005)
+            vol60 = max(_realized_vol(s.closes[-61:]), 0.005)
+            tow_m[s.instrument_id] = ovn_minus_intra / vol20
+            tr_m[s.instrument_id] = (s.closes[-1] / s.closes[-61] - 1.0) / vol60
+            vol_m[s.instrument_id] = vol20
+            v20 = sum(s.volumes[-20:]) / 20.0
+            v5 = sum(s.volumes[-5:]) / 5.0
+            vr_m[s.instrument_id] = v5 / max(v20, 1e-6)
+            amts = [s.closes[k] * s.volumes[k] for k in range(-20, 0) if s.closes[k] > 0 and s.volumes[k] > 0]
+            amt_m[s.instrument_id] = math.log((sum(amts) / len(amts)) + 1.0) if amts else 0.0
+        if not tow_m:
+            return {}
+        zt, ztr, zvl, zvr, zam = _winsor_z_map(tow_m), _winsor_z_map(tr_m), _winsor_z_map(vol_m), _winsor_z_map(vr_m), _winsor_z_map(amt_m)
+        return _pct_ranks({i: 0.30 * zt[i] + 0.20 * ztr[i] - 0.20 * zvl[i] - 0.15 * zam[i] - 0.15 * zvr[i] for i in tow_m})
 
     def _rec_sector_tail_ortho(slices: Sequence[DailyStockBarSlice]) -> dict[str, float]:
         s_sec = score_aaai2024_sector_hypergraph(slices)
@@ -643,6 +761,14 @@ def _build_alphaprobe_recipes() -> list[tuple[str, str, int, str, dict[str, Any]
             _rec_ovn_lowvol,
         ),
         (
+            "ap_d1_uncrowded_tug_cool",
+            "paper_jfqa2025_micro_tug_of_war",
+            1,
+            "AlphaPROBE-D1: E102去拥挤隔夜拔河×缩量反追高因子",
+            {"ast": "ZBlend(0.40*TugOfWar20, -0.20*VolRatio5, -0.15*UpperShadow5, -0.15*LogAmt20, -0.10*ChaseExcess5)", "depth": 1},
+            _rec_uncrowded_tug_cool,
+        ),
+        (
             "ap_d1_amihud_tail",
             "paper_icml2025_alphaqcm_tail",
             1,
@@ -651,20 +777,12 @@ def _build_alphaprobe_recipes() -> list[tuple[str, str, int, str, dict[str, Any]
             _rec_amihud_tail,
         ),
         (
-            "ap_d2_ebm_interpretable",
-            "paper_kdd2026_alphaeval_rre",
+            "ap_d2_smooth_anticrowd",
+            "paper_jf2026_margin_lottery_shield",
             2,
-            "AlphaPROBE-D2: KDD2026 EBM四维可解释能量因子",
-            {"ast": "EBM_Add(TrendEnergy, ChipVWAP, NegAmihud, VP_Corr)", "depth": 2},
-            score_kdd2026_ebm_interpretable,
-        ),
-        (
-            "ap_d2_lot_ebm_blend",
-            "paper_ms2025_lot_momentum",
-            2,
-            "AlphaPROBE-D2: 一手门槛动量×EBM流动性复合",
-            {"ast": "Blend(0.55*LotMom, 0.45*EBM_Energy)", "depth": 2},
-            _rec_lot_amihud_mom,
+            "AlphaPROBE-D2: E102平滑趋势×隔夜承接×低波防拥挤因子",
+            {"ast": "ZBlend(0.30*TugOfWar20, 0.20*SmoothTrend60, -0.20*Vol20, -0.15*LogAmt20, -0.15*VolRatio5)", "depth": 2},
+            _rec_smooth_anticrowd,
         ),
         (
             "ap_d3_sector_tail_ortho",

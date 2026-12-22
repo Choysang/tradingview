@@ -51,6 +51,11 @@ if (Test-Path "$root\secrets\gemini.key") { $env:PULSE_GEMINI_KEY_FILE = "$root\
 # A missing server key must never fall back to a desktop credential.
 $env:PULSE_HITHINK_KEY_FILE = "$root\secrets\hithink.key"
 $env:PULSE_HITHINK_OFF_FILE = "$root\switches\hithink.off"
+$env:PULSE_HITHINK_LEDGER = "$root\var\lake\hithink\usage.sqlite3"
+if (-not $env:PULSE_HITHINK_DAILY_CAP) { $env:PULSE_HITHINK_DAILY_CAP = '600' }
+if (-not $env:PULSE_GEMINI_THINKING_LEVEL) { $env:PULSE_GEMINI_THINKING_LEVEL = 'xhigh' }
+$env:PULSE_GEMINI_OFF_FILE = "$root\switches\gemini.off"
+if (-not $env:PULSE_LLM_ALLOWED_MODELS) { $env:PULSE_LLM_ALLOWED_MODELS = 'gpt-6-luna,gemini-4-neon' }
 $tools = "$root\tools"
 $pyrel = 'python\cpython-3.13.15-windows-x86_64-none\python.exe'
 $uv = "$tools\uv.exe"

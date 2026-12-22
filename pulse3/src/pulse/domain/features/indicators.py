@@ -431,3 +431,112 @@ def limit_count(close: Series, limit_pct: float, n: int) -> list[float | None]:
         if run >= n and i >= n:
             out[i] = float(s)
     return out
+
+
+def tug_of_war(open_: Series, close: Series, n: int = 20, *, vol_floor: float = 0.005) -> list[float | None]:
+    """Volatility-scaled overnight-minus-intraday tug-of-war over the last ``n`` bars (E102).
+
+    At each valid bar i >= 1:
+        tow_i = log(open_i / close_{i-1}) - log(close_i / open_i)
+        ret_i = close_i / close_{i-1} - 1
+    Returns ``sum(tow) / max(sample_std(ret), vol_floor)`` over the trailing ``n`` consecutive valid
+    bars. Any missing/non-positive bar resets the run (never forward-filled or zero-imputed).
+    """
+    if n < 2:
+        raise ValueError("n must be >= 2")
+    if not math.isfinite(vol_floor) or vol_floor <= 0:
+        raise ValueError("vol_floor must be positive and finite")
+    size = len(close)
+    if len(open_) != size:
+        raise ValueError("open and close lengths differ")
+    out: list[float | None] = [None] * size
+    if size <= n:
+        return out
+    isfinite = math.isfinite
+    # Keep only the values that will leave the window. Summation order matches v1.
+    tows = [0.0] * n
+    returns = [0.0] * n
+    run = 0
+    tow_sum = ret_sum = ret_sq = 0.0
+    for i in range(1, size):
+        pc, o, c = close[i - 1], open_[i], close[i]
+        if (pc is None or o is None or c is None or pc <= 0 or o <= 0 or c <= 0
+                or not isfinite(pc) or not isfinite(o) or not isfinite(c)):
+            run = 0
+            tow_sum = ret_sum = ret_sq = 0.0
+            continue
+        fpc, fo, fc = float(pc), float(o), float(c)
+        ti = math.log(fo / fpc) - math.log(fc / fo)
+        ri = fc / fpc - 1.0
+        slot = run % n
+        tow_sum += ti
+        ret_sum += ri
+        ret_sq += ri * ri
+        if run >= n:
+            old_r = returns[slot]
+            tow_sum -= tows[slot]
+            ret_sum -= old_r
+            ret_sq -= old_r * old_r
+        tows[slot] = ti
+        returns[slot] = ri
+        run += 1
+        if run >= n:
+            mean_r = ret_sum / n
+            var_r = max(0.0, (ret_sq - n * mean_r * mean_r) / (n - 1))
+            vol = max(math.sqrt(var_r), vol_floor)
+            out[i] = tow_sum / vol
+    return out
+
+
+def smooth_trend(close: Series, n: int = 60, *, vol_floor: float = 0.005) -> list[float | None]:
+    """Risk-adjusted medium-term smooth trend: ``roc(close, n) / max(ret_std(close, n), vol_floor)`` (E102)."""
+    if n < 2:
+        raise ValueError("n must be >= 2")
+    if not math.isfinite(vol_floor) or vol_floor <= 0:
+        raise ValueError("vol_floor must be positive and finite")
+    clean = [v if v is not None and v > 0 and math.isfinite(v) else None for v in close]
+    out = roc(clean, n)
+    # Bound the temporary array in the shared sliding-window standard deviation.
+    block = max(128, 16384 // n)
+    for start in range(n, len(clean), block):
+        stds = ret_std(clean[start - n:start + block], n)
+        for i, std in enumerate(stds[n:], start):
+            value = out[i]
+            out[i] = value / max(std, vol_floor) if value is not None and std is not None else None
+    return out
+
+
+def log_amount_avg(close: Series, volume: Series, n: int = 20) -> list[float | None]:
+    """Natural log of trailing ``n``-bar mean close*volume liquidity proxy (E102)."""
+    if n < 1:
+        raise ValueError("n must be >= 1")
+    size = len(close)
+    if len(volume) != size:
+        raise ValueError("close and volume lengths differ")
+    isfinite = math.isfinite
+    amts: list[float | None] = [None] * size
+    for i, (c, v) in enumerate(zip(close, volume)):
+        if c is None or v is None:
+            continue
+        fc, fv = float(c), float(v)
+        if fc > 0.0 and fv > 0.0 and isfinite(fc) and isfinite(fv):
+            amts[i] = fc * fv
+    avg = ma(amts, n)
+    return [None if a is None or a < 0.0 else math.log(a + 1.0) for a in avg]
+
+
+def chase_excess(close: Series, n: int = 5, threshold: float = 0.05) -> list[float | None]:
+    """Asymmetric one-sided anti-chase guard: ``max(0.0, roc(close, n) - threshold)`` (E102).
+
+    Penalizes limit-up/parabolic short-term chasing when paired with direction=-1,
+    while assigning 0.0 (no bonus) to flat or declining falling-knife stocks.
+    """
+    if n < 1 or not math.isfinite(threshold) or threshold < 0:
+        raise ValueError("n must be positive and threshold finite and non-negative")
+    out = roc(close, n)
+    run = 0
+    for i, price in enumerate(close):
+        run = run + 1 if price is not None and price > 0 and math.isfinite(price) else 0
+        change = out[i]
+        out[i] = max(0.0, change - threshold) if run > n and change is not None else None
+    return out

@@ -191,6 +191,24 @@ def test_provider_repr_does_not_include_private_gateway_parameters():
         assert FAKE_KEY not in repr(client)
 
 
+@pytest.mark.parametrize("base", ["http://example.org", "https://user@example.org", "https://example.org/?token=x"])
+def test_unsafe_gemini_endpoint_fails_before_http(base):
+    transport = httpx.MockTransport(lambda req: pytest.fail("must not send API key"))
+    with GC.GeminiClient(FAKE_KEY, base_url=base, transport=transport) as client:
+        with pytest.raises(GC.CallFailed, match="invalid_gemini_endpoint"):
+            client.ask("test")
+
+
+def test_gemini_switch_is_checked_on_each_call(monkeypatch, tmp_path):
+    switch = tmp_path / "gemini.off"
+    monkeypatch.setenv("PULSE_GEMINI_OFF_FILE", str(switch))
+    transport = httpx.MockTransport(lambda req: pytest.fail("must not send while disabled"))
+    with GC.GeminiClient(FAKE_KEY, transport=transport) as client:
+        switch.touch()
+        with pytest.raises(GC.CallStop, match="switch_off"):
+            client.ask("test")
+
+
 def test_alert_llm_client_supports_gemini_4_neon_xhigh(tmp_path):
     gkey = tmp_path / "gemini.key"
     gkey.write_bytes(f"\ufeff{FAKE_KEY}\n".encode("utf-8"))

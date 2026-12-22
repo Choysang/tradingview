@@ -17,9 +17,12 @@ Storage contract:
 """
 from __future__ import annotations
 
+import hashlib
 import io
+from contextlib import ExitStack
 import json
 import os
+import shutil
 import tempfile
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -183,9 +186,13 @@ def _merge_parquet(
 def normalize_daily_k_parquet(parquet_bytes: bytes) -> pl.DataFrame:
     """Parse raw Tonghuashun Market Dump daily-k Parquet into Pulse 3 canonical raw daily bar frame."""
     tbl = pq.read_table(io.BytesIO(parquet_bytes))
-    raw = pl.from_arrow(tbl)
-    if not isinstance(raw, pl.DataFrame):
-        raise ValueError("expected DataFrame from daily-k parquet")
+    return _normalize_bars(pl.from_arrow(tbl))
+
+
+def _normalize_bars(raw: pl.DataFrame) -> pl.DataFrame:
+    for column, expected in (("adjusted", "none"), ("interval", "1d")):
+        if column in raw.columns and not (raw[column] == expected).fill_null(False).all():
+            raise ValueError(f"daily-k must have {column}={expected}")
     required = {"thscode", "date_ms", "open_price", "high_price", "low_price", "close_price", "volume", "turnover"}
     missing = required - set(raw.columns)
     if missing:
@@ -381,6 +388,56 @@ def compute_ratio_qfq(raw_bars: pl.DataFrame, adj_events: pl.DataFrame) -> pl.Da
     return out
 
 
+def _stage_bars(directory: Path, raw_path: Path, incoming: bytes, adj: pl.DataFrame, *,
+                rebuild_qfq: bool, batch_size: int = 131072) -> tuple[int, int]:
+    """Bound memory by grouping all dates of each ticker together, even across Parquet row groups."""
+    parts: dict[str, list[Path]] = {}
+    sources = [raw_path] if raw_path.exists() else []
+    downloaded = 0
+    for source in [*sources, io.BytesIO(incoming)]:
+        with pq.ParquetFile(source) as pf:
+            for batch in pf.iter_batches(batch_size, use_threads=False):
+                frame = pl.from_arrow(batch)
+                if source is not raw_path:
+                    frame = _normalize_bars(frame)
+                    downloaded += frame.height
+                if (frame["trade_date"].null_count() or
+                        not frame["thscode"].str.contains(r"^\d{6}\.[A-Z]+$").fill_null(False).all()):
+                    raise ValueError("invalid daily-k key")
+                # Scratch names use sequence numbers only. New data follows old in each bucket.
+                groups = frame.with_columns(pl.col("thscode").str.slice(0, 4).alias("_prefix"))
+                for (prefix,), chunk in groups.partition_by("_prefix", as_dict=True, include_key=False).items():
+                    paths = parts.setdefault(prefix, [])
+                    path = directory / f"{prefix}-{len(paths)}.ipc"
+                    chunk.write_ipc(path, compression="lz4")
+                    paths.append(path)
+    if downloaded == 0:
+        raise ValueError("empty daily-k dump")
+
+    total = 0
+    writers = {}
+    with ExitStack() as stack:
+        def write(name, frame):
+            table = frame.to_arrow()
+            if name not in writers:
+                writers[name] = stack.enter_context(pq.ParquetWriter(directory / name, table.schema, compression="zstd"))
+            writers[name].write_table(table)
+
+        for prefix, paths in sorted(parts.items()):
+            bars = pl.concat([pl.read_ipc(p.read_bytes()) for p in paths], how="vertical_relaxed")
+            for path in paths:
+                path.unlink()
+            bars = bars.unique(subset=["thscode", "trade_date"], keep="last").sort(["thscode", "date_ms"])
+            write(raw_path.name, bars)
+            if rebuild_qfq:
+                events = adj.filter(pl.col("thscode").str.starts_with(prefix))
+                write(f"{DS_BARS_QFQ}.parquet", compute_ratio_qfq(bars, events))
+            total += bars.height
+    if any(pq.read_metadata(directory / name).num_rows != total for name in writers):
+        raise ValueError("incomplete staged daily bars")
+    return downloaded, total
+
+
 def reconcile_bars(hithink_raw: pl.DataFrame, reference_raw: pl.DataFrame, *, rel_tol: float = 1e-4) -> dict[str, Any]:
     """Compare Tonghuashun raw daily bars against another Pulse 3 raw dataset (e.g. Sina) by (ticker, trade_date)."""
     h_cols = {"ticker", "trade_date", "open", "high", "low", "close", "volume"}
@@ -457,10 +514,10 @@ class HithinkWarehouseService:
     def load_state(self) -> dict[str, Any]:
         if not self.state_path.exists():
             return {}
-        try:
-            return json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return {}
+        state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            raise ValueError("malformed HiThink checkpoint")
+        return state
 
     def save_state(self, state: Mapping[str, Any]) -> None:
         _atomic_write_json(self.state_path, state)
@@ -469,6 +526,25 @@ class HithinkWarehouseService:
         if not self._lake_store:
             return None
         return self._lake_store.put_bytes(cap.body, owner="hithink", kind="raw", suffix=".json").sha256
+
+    def _publish_staged(self, stage: Path, targets: Sequence[Path], state: dict) -> None:
+        """Publish complete outputs with their checkpoint last. Restore replaced files on failure."""
+        replaced = []
+        try:
+            for target in targets:
+                if target.exists():
+                    os.link(target, stage / target.stem)
+                os.replace(stage / target.name, target)
+                replaced.append(target)
+            self.save_state(state)
+        except BaseException:
+            for target in reversed(replaced):
+                prior = stage / target.stem
+                if prior.exists():
+                    os.replace(prior, target)
+                else:
+                    target.unlink()
+            raise
 
     def _archive_parquet_blob(self, blob: bytes) -> str | None:
         if not self._lake_store:
@@ -510,83 +586,71 @@ class HithinkWarehouseService:
     def sync_dumps(self, *, mode: str = "auto", rebuild_qfq: bool = True) -> dict[str, Any]:
         """Sync full-market Parquet dumps into ``bars_raw_1d``, ``adjustment_events`` and ``bars_qfq_1d``.
 
-        ``mode="auto"`` picks ``daily-k`` (10y full) if local ``bars_raw_1d`` is missing or lags > 7
-        calendar-adjusted trading days (~10 calendar days), otherwise uses ``daily-k-10d`` (~1 MB).
+        ``mode="auto"`` picks ``daily-k`` (10y full) if local ``bars_raw_1d`` is missing or lags > 10
+        calendar days, otherwise uses ``daily-k-10d``. Use restore-dumps for earlier holes.
         """
         adp = self._require_adapter()
         bars_path = self.dataset_path(DS_BARS_RAW)
-        adj_path = self.dataset_path(DS_ADJ_EVENTS)
-        qfq_path = self.dataset_path(DS_BARS_QFQ)
-
         chosen = mode
         if mode == "auto":
-            if not bars_path.exists():
-                chosen = "full"
-            else:
-                s = pl.read_parquet(bars_path, columns=["trade_date"])["trade_date"].drop_nulls()
-                if s.len() == 0:
-                    chosen = "full"
-                else:
-                    last_d = date.fromisoformat(str(s.max()))
-                    chosen = "full" if (_today_cst() - last_d).days > 10 else "incremental"
+            last = (pl.scan_parquet(bars_path).select(pl.col("trade_date").max()).collect().item()
+                    if bars_path.exists() else None)
+            chosen = "full" if not last or (_today_cst() - date.fromisoformat(last)).days > 10 else "incremental"
 
         dump_kind = "daily-k" if chosen == "full" else "daily-k-10d"
-        dl_bars = adp.download_market_dump(dump_kind)
-        bars_raw_sha = self._archive_parquet_blob(dl_bars.parquet_bytes)
-        new_bars = normalize_daily_k_parquet(dl_bars.parquet_bytes)
-        if chosen == "full" and not bars_path.exists():
-            dedup_bars = new_bars.unique(subset=["thscode", "trade_date"], keep="last").sort(["thscode", "date_ms"])
-            _atomic_write_parquet(bars_path, dedup_bars)
-            total_bars = dedup_bars.height
-        else:
-            total_bars = _merge_parquet(bars_path, new_bars, ["thscode", "trade_date"], ["thscode", "date_ms"])
+        bars = adp.download_market_dump(dump_kind).parquet_bytes
+        bars_sha = self._archive_parquet_blob(bars)
+        adj = adp.download_market_dump("adjustment-factors").parquet_bytes
+        return self._install_dumps(bars, adj, bars_sha, self._archive_parquet_blob(adj),
+                                   mode=chosen, dump_kind=dump_kind, rebuild_qfq=rebuild_qfq)
 
-        dl_adj = adp.download_market_dump("adjustment-factors")
-        adj_raw_sha = self._archive_parquet_blob(dl_adj.parquet_bytes)
-        adj_df = normalize_adjustment_events_parquet(dl_adj.parquet_bytes).unique(
+    def restore_dumps(self, bars_sha: str, adj_sha: str) -> dict[str, Any]:
+        """Replay two hash-verified raw objects without credentials or HTTP."""
+        if self._lake_store is None:
+            raise ValueError("restore requires the raw archive")
+        return self._install_dumps(self._lake_store.read_object(bars_sha), self._lake_store.read_object(adj_sha),
+                                   bars_sha, adj_sha, mode="restore", dump_kind="archive", rebuild_qfq=True)
+
+    def _install_dumps(self, bars: bytes, adj: bytes, bars_sha: str | None, adj_sha: str | None, *,
+                       mode: str, dump_kind: str, rebuild_qfq: bool) -> dict[str, Any]:
+        state = self.load_state()
+        adj_df = normalize_adjustment_events_parquet(adj).unique(
             subset=["thscode", "ex_date"], keep="last"
         ).sort(["thscode", "ex_date_ms"])
-        _atomic_write_parquet(adj_path, adj_df)
-
-        qfq_rows = 0
-        if rebuild_qfq:
-            full_raw = pl.read_parquet(bars_path)
-            qfq_df = compute_ratio_qfq(full_raw, adj_df)
-            _atomic_write_parquet(qfq_path, qfq_df)
-            qfq_rows = qfq_df.height
-
-        state = self.load_state()
-        state["last_dumps_sync"] = {
-            "at": _now_utc_iso(),
-            "mode": chosen,
-            "dump_kind": dump_kind,
-            "bars_rows": total_bars,
-            "adj_rows": adj_df.height,
-            "qfq_rows": qfq_rows,
-            "bars_raw_sha256": bars_raw_sha,
-            "adj_raw_sha256": adj_raw_sha,
-        }
-        self.save_state(state)
+        raw_path = self.dataset_path(DS_BARS_RAW)
+        adj_path = self.dataset_path(DS_ADJ_EVENTS)
+        self.datasets_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=self.datasets_dir, prefix=".bars-") as folder:
+            stage = Path(folder)
+            downloaded, total = _stage_bars(stage, raw_path, bars, adj_df, rebuild_qfq=rebuild_qfq)
+            adj_df.write_parquet(stage / adj_path.name, compression="zstd")
+            targets = [raw_path, adj_path]
+            if rebuild_qfq:
+                targets.append(self.dataset_path(DS_BARS_QFQ))
+            checkpoint = {
+                "at": _now_utc_iso(), "mode": mode, "dump_kind": dump_kind,
+                "bars_rows": total, "adj_rows": adj_df.height, "qfq_rows": total if rebuild_qfq else 0,
+                "bars_raw_sha256": bars_sha, "adj_raw_sha256": adj_sha,
+            }
+            state["last_dumps_sync"] = checkpoint
+            if mode in {"full", "restore"}:
+                state["last_history_import"] = checkpoint
+            self._publish_staged(stage, targets, state)
         return {
-            "mode": chosen,
-            "dump_kind": dump_kind,
-            "downloaded_bars_rows": new_bars.height,
-            "total_bars_rows": total_bars,
-            "adj_rows": adj_df.height,
-            "qfq_rows": qfq_rows,
-            "bars_bytes": len(dl_bars.parquet_bytes),
-            "adj_bytes": len(dl_adj.parquet_bytes),
+            "mode": mode, "dump_kind": dump_kind, "downloaded_bars_rows": downloaded,
+            "total_bars_rows": total, "adj_rows": adj_df.height, "qfq_rows": checkpoint["qfq_rows"],
+            "bars_bytes": len(bars), "adj_bytes": len(adj),
         }
 
     # ── 2. Meta (All A-Shares + Indices + ETFs + Trading Calendar + IPO + Futures Basis) ──
     def sync_meta(self, *, asset_types: Sequence[str] = ("a-share", "a-share-index", "fund-etf", "futures")) -> dict[str, Any]:
         adp = self._require_adapter()
-        snap_date = _today_cst().isoformat()
-        avail = _now_utc_iso()
         ticker_rows: list[dict[str, Any]] = []
         name_hist_rows: list[dict[str, Any]] = []
 
         caps, items, _ = adp.tickers_list_all(asset_type=",".join(asset_types), page_size=10000)
+        avail = _now_utc_iso()
+        snap_date = datetime.fromisoformat(avail).astimezone(CST).date().isoformat()
         for c in caps:
             self._archive_capture(c)
         for it in items:
@@ -781,32 +845,18 @@ class HithinkWarehouseService:
     # ── 4. Short-Term Special Data (Pools, Stats, Ladder, LHB, Abnormal, Anomaly, Hot, Auction, News) ──
     def sync_special_daily(self, *, session_date: date | str | None = None) -> dict[str, Any]:
         adp = self._require_adapter()
-        avail = _now_utc_iso()
         target_d = date.fromisoformat(session_date) if isinstance(session_date, str) else session_date
+        historical = target_d is not None and target_d < _today_cst()
         fallback_date = (target_d or _today_cst()).isoformat()
         summary: dict[str, Any] = {}
-
-        # Limit-up / down / break pools
-        for key, fn, ds_name in (
-            ("limit_up_pool", adp.limit_up_pool, DS_LIMIT_UP_POOL),
-            ("limit_down_pool", adp.limit_down_pool, DS_LIMIT_DOWN_POOL),
-            ("limit_break_pool", adp.limit_break_pool, DS_LIMIT_BREAK_POOL),
-        ):
-            try:
-                caps, items, ts = fn(session_date=target_d)
-                for c in caps:
-                    self._archive_capture(c)
-                td = _date_iso_from_ms(ts) if (target_d is None and ts) else fallback_date
-                rows = [{**it, "trade_date": td, "available_at": avail} for it in items if it.get("thscode")]
-                total = _merge_parquet(self.dataset_path(ds_name), _rows_to_df(rows), ["trade_date", "thscode"], ["trade_date", "thscode"]) if rows else 0
-                summary[key] = {"fetched": len(rows), "total": total, "trade_date": td}
-            except H.HithinkDataNotReady as exc:
-                summary[key] = {"not_ready": str(exc)}
 
         # Limit-up statistics
         try:
             c_st, d_st = adp.limit_up_statistics(session_date=target_d)
             self._archive_capture(c_st)
+            if target_d and d_st.get("trade_date") != fallback_date:
+                raise ValueError("limit statistics returned a different session")
+            avail = _now_utc_iso()
             if d_st.get("trade_date"):
                 st_row = {
                     "trade_date": d_st.get("trade_date"),
@@ -822,38 +872,33 @@ class HithinkWarehouseService:
                 total = _merge_parquet(self.dataset_path(DS_LIMIT_UP_STATS), _rows_to_df([st_row]), ["trade_date"], ["trade_date"])
                 summary["limit_up_stats"] = {"trade_date": d_st.get("trade_date"), "total": total}
         except H.HithinkDataNotReady as exc:
+            if historical:
+                raise
             summary["limit_up_stats"] = {"not_ready": str(exc)}
 
-        # Limit-up ladder (30d matrix)
-        try:
-            c_lad, d_lad = adp.limit_up_ladder()
-            self._archive_capture(c_lad)
-            lad_rows: list[dict[str, Any]] = []
-            for day_obj in d_lad.get("item") or []:
-                raw_d = str(day_obj.get("date") or "")
-                td = f"{raw_d[:4]}-{raw_d[4:6]}-{raw_d[6:8]}" if len(raw_d) == 8 else raw_d
-                boards = day_obj.get("boards") or {}
-                for b_key, stocks in boards.items():
-                    for s in stocks or []:
-                        if not s.get("thscode"):
-                            continue
-                        lad_rows.append(
-                            {
-                                "trade_date": td,
-                                "board_bucket": b_key,
-                                "thscode": s.get("thscode"),
-                                "ticker": s.get("ticker"),
-                                "name": s.get("name"),
-                                "board_num": s.get("board_num"),
-                                "seal_nextday": s.get("seal_nextday"),
-                                "sign_level": s.get("sign_level"),
-                                "available_at": avail,
-                            }
-                        )
-            total = _merge_parquet(self.dataset_path(DS_LIMIT_UP_LADDER), _rows_to_df(lad_rows), ["trade_date", "thscode"], ["trade_date", "thscode"]) if lad_rows else 0
-            summary["limit_up_ladder"] = {"fetched": len(lad_rows), "total": total}
-        except H.HithinkDataNotReady as exc:
-            summary["limit_up_ladder"] = {"not_ready": str(exc)}
+        # Limit-up / down / break pools
+        for key, fn, ds_name in (
+            ("limit_up_pool", adp.limit_up_pool, DS_LIMIT_UP_POOL),
+            ("limit_down_pool", adp.limit_down_pool, DS_LIMIT_DOWN_POOL),
+            ("limit_break_pool", adp.limit_break_pool, DS_LIMIT_BREAK_POOL),
+        ):
+            try:
+                caps, items, ts = fn(session_date=target_d)
+                for c in caps:
+                    self._archive_capture(c)
+                # The envelope timestamp is server time, even for historical date_ms requests.
+                # Validate the trading session via the dated statistics and any explicit per-row dates.
+                td = fallback_date if target_d else (_date_iso_from_ms(ts) if ts else fallback_date)
+                if historical and any(it.get("trade_date") not in (None, td) for it in items):
+                    raise ValueError(f"{key} response is for a different session")
+                avail = _now_utc_iso()
+                rows = [{**it, "trade_date": td, "available_at": avail} for it in items if it.get("thscode")]
+                total = _merge_parquet(self.dataset_path(ds_name), _rows_to_df(rows), ["trade_date", "thscode"], ["trade_date", "thscode"]) if rows else 0
+                summary[key] = {"fetched": len(rows), "total": total, "trade_date": td}
+            except H.HithinkDataNotReady as exc:
+                if historical:
+                    raise
+                summary[key] = {"not_ready": str(exc)}
 
         # Dragon-Tiger List (all, org, hot_money): when session_date is omitted, try today first
         # (upstream defaults to previous trading day on trading days), falling back to upstream default.
@@ -869,6 +914,9 @@ class HithinkWarehouseService:
                         raise
                     c_lhb, d_lhb = adp.dragon_tiger_list(board_type=btype, session_date=None)
                 self._archive_capture(c_lhb)
+                if historical and d_lhb.get("trade_date") != fallback_date:
+                    raise ValueError("dragon-tiger list returned a different session")
+                avail = _now_utc_iso()
                 td = d_lhb.get("trade_date") or fallback_date
                 for it in d_lhb.get("stock_items") or []:
                     if not it.get("thscode"):
@@ -921,6 +969,8 @@ class HithinkWarehouseService:
                             }
                         )
             except (H.HithinkDataNotReady, H.HithinkRequestError):
+                if historical:
+                    raise
                 continue
         if lhb_stock_rows:
             t_s = _merge_parquet(
@@ -938,6 +988,41 @@ class HithinkWarehouseService:
                 ["trade_date", "hot_money_name", "thscode", "range_days"],
             )
             summary["lhb_hot_money"] = {"fetched": len(lhb_hm_rows), "total": t_h}
+
+        # Undated live feeds must never run for every historical date or be stamped as past observations.
+        if historical:
+            return summary
+        avail = _now_utc_iso()
+        # Limit-up ladder (30d matrix)
+        try:
+            c_lad, d_lad = adp.limit_up_ladder()
+            self._archive_capture(c_lad)
+            lad_rows: list[dict[str, Any]] = []
+            for day_obj in d_lad.get("item") or []:
+                raw_d = str(day_obj.get("date") or "")
+                td = f"{raw_d[:4]}-{raw_d[4:6]}-{raw_d[6:8]}" if len(raw_d) == 8 else raw_d
+                boards = day_obj.get("boards") or {}
+                for b_key, stocks in boards.items():
+                    for s in stocks or []:
+                        if not s.get("thscode"):
+                            continue
+                        lad_rows.append(
+                            {
+                                "trade_date": td,
+                                "board_bucket": b_key,
+                                "thscode": s.get("thscode"),
+                                "ticker": s.get("ticker"),
+                                "name": s.get("name"),
+                                "board_num": s.get("board_num"),
+                                "seal_nextday": s.get("seal_nextday"),
+                                "sign_level": s.get("sign_level"),
+                                "available_at": avail,
+                            }
+                        )
+            total = _merge_parquet(self.dataset_path(DS_LIMIT_UP_LADDER), _rows_to_df(lad_rows), ["trade_date", "thscode"], ["trade_date", "thscode"]) if lad_rows else 0
+            summary["limit_up_ladder"] = {"fetched": len(lad_rows), "total": total}
+        except H.HithinkDataNotReady as exc:
+            summary["limit_up_ladder"] = {"not_ready": str(exc)}
 
         # Abnormal monitor (严重异动 / 重点监控)
         caps_ab, ab_items = adp.abnormal_monitor_list(state="current")
@@ -1408,58 +1493,121 @@ class HithinkWarehouseService:
         }
 
     # ── 8. Resumable 1-Year History Backfill (Limit Stats, Hot History, LHB) ──
-    def backfill_special_history(self, *, max_days: int = 30) -> dict[str, Any]:
-        """Politely backfill up to ``max_days`` of recent 1-year trading days from local calendar."""
+    def recover_missing_sessions(self, *, before: str, max_days: int) -> dict[str, Any]:
+        """Fill empty sessions only. Leave a durable stop marker and raw receipts on any failure."""
+        if not before or not 1 <= max_days <= 40 or not self._lake_store:
+            raise ValueError("verified recovery needs an exclusive cutoff, 1–40 days and raw archiving")
+        cutoff = min(date.fromisoformat(before), _today_cst()).isoformat()
+        state = self.load_state()
+        done = set(state.get("backfill_special_days", []))
+        calendar = pl.read_parquet(self.dataset_path(DS_CALENDAR), columns=["trade_date"])
+        pending = sorted({d for d in calendar["trade_date"] if d and d < cutoff} - done, reverse=True)
+        if not pending:
+            return {"days_processed": 0, "remaining_days": 0}
+        days = pending[:max_days]
+        pools = (DS_LIMIT_UP_POOL, DS_LIMIT_DOWN_POOL, DS_LIMIT_BREAK_POOL)
+        names = (*pools, DS_LIMIT_UP_STATS, DS_LHB_STOCKS, DS_LHB_HOT_MONEY, DS_HOT_STOCK_HISTORY)
+
+        def fingerprints():
+            return {p: hashlib.sha256(p.read_bytes()).digest() for p in map(self.dataset_path, names) if p.exists()}
+
+        original = fingerprints()
+        current = {}
+        for name in names:
+            path = self.dataset_path(name)
+            if path.exists():
+                current[name] = pl.read_parquet(path)
+                if set(days).intersection(current[name]["trade_date"]):
+                    raise ValueError("session already partially populated; reconcile locally before fetching")
+        prices = (pl.scan_parquet(self.dataset_path(DS_BARS_RAW))
+                  .filter(pl.col("trade_date").is_in(days)).select("trade_date", "thscode", "close")
+                  .collect(engine="streaming"))
+        if set(prices["trade_date"]) != set(days):
+            raise ValueError("missing reference prices for recovery")
+        if shutil.disk_usage(self.base_dir).free < 5 * 1024 ** 3:
+            raise OSError("below recovery disk reserve")
+        lock = self.base_dir / "backfill-pending.jsonl"
+        receipt = self.base_dir / f"backfill-{days[-1]}-{days[0]}.jsonl"
+        if receipt.exists():
+            raise ValueError("batch already archived")
+        with lock.open("x", encoding="utf-8") as log, tempfile.TemporaryDirectory(dir=self.base_dir) as tmp:
+            def record(**entry):
+                log.write(json.dumps(entry) + "\n")
+                log.flush()
+                os.fsync(log.fileno())
+
+            record(sessions=days)
+
+            class StagingWarehouse(HithinkWarehouseService):
+                def _archive_capture(staged, cap: Capture) -> str | None:
+                    sha = self._archive_capture(cap)
+                    record(endpoint=cap.endpoint_id, sha=sha, fetched_at=cap.fetched_at.isoformat())
+                    return sha
+
+            staged = StagingWarehouse(tmp, self._require_adapter(), archive_raw=False)
+            staged.datasets_dir.mkdir(parents=True)
+            pl.DataFrame({"trade_date": days}).write_parquet(staged.dataset_path(DS_CALENDAR))
+            staged.backfill_special_history(max_days=len(days), before=cutoff)
+            targets = []
+            for name in names:
+                patch = staged.dataset_path(name)
+                required = name in (DS_LIMIT_UP_STATS, DS_HOT_STOCK_HISTORY)
+                if not required and not patch.exists():
+                    continue
+                data = pl.read_parquet(patch)
+                observed = set(data["trade_date"])
+                if not observed.issubset(days) or (required and observed != set(days)):
+                    raise ValueError(f"{name} did not cover the expected trading sessions")
+                if name in pools:
+                    matched = data.select("trade_date", "thscode", "last_price").join(
+                        prices, on=["trade_date", "thscode"], how="left", validate="m:1")
+                    if matched.filter((pl.col("last_price") - pl.col("close")).abs() < 0.001).height != data.height:
+                        raise ValueError(f"{name} prices disagree with daily bars")
+                if name in current:
+                    combined = pl.concat([data, current[name]], how="diagonal_relaxed")
+                    if not combined.tail(current[name].height).select(current[name].columns).equals(current[name]):
+                        raise ValueError(f"{name} merge would change existing observations")
+                    _atomic_write_parquet(patch, combined)
+                targets.append(self.dataset_path(name))
+            if self.load_state() != state or fingerprints() != original:
+                raise ValueError("warehouse changed during recovery")
+            state["backfill_special_days"] = sorted(done.union(days))
+            self._publish_staged(staged.datasets_dir, targets, state)
+        lock.rename(receipt)
+        return {"days_processed": len(days), "remaining_days": len(pending) - len(days)}
+
+    def backfill_special_history(self, *, max_days: int = 30, before: str | None = None) -> dict[str, Any]:
+        """Backfill only historical endpoints, newest first. Checkpoint after each complete day."""
+        if max_days < 1:
+            raise ValueError("max_days must be positive")
+        cutoff = min(date.fromisoformat(before), _today_cst()) if before else _today_cst()
         adp = self._require_adapter()
         cal_path = self.dataset_path(DS_CALENDAR)
         if not cal_path.exists():
-            self.sync_meta(asset_types=("a-share",))
-        cal_dates = sorted(
-            pl.read_parquet(cal_path, columns=["trade_date"])["trade_date"].drop_nulls().to_list(),
-            reverse=True,
-        )
+            self.sync_meta()
+        sessions = set(pl.read_parquet(cal_path, columns=["trade_date"])["trade_date"].drop_nulls().to_list())
         state = self.load_state()
-        done_days = set(state.get("backfill_special_days") or [])
-        pending = [d for d in cal_dates if d not in done_days][:max_days]
-        avail = _now_utc_iso()
-
-        hot_hist_rows: list[dict[str, Any]] = []
-        processed: list[str] = []
-        try:
-            for d_str in pending:
-                self.sync_special_daily(session_date=d_str)
-                try:
-                    c_hh, d_hh = adp.hot_stock_list_history(d_str)
-                    self._archive_capture(c_hh)
-                    for it in d_hh.get("item") or []:
-                        if it.get("thscode"):
-                            hot_hist_rows.append(
-                                {
-                                    "trade_date": d_hh.get("date") or d_str,
-                                    "thscode": it["thscode"],
-                                    "ticker": it.get("ticker"),
-                                    "name": it.get("name"),
-                                    "rank": it.get("rank"),
-                                    "available_at": avail,
-                                }
-                            )
-                except (H.HithinkDataNotReady, H.HithinkRequestError):
-                    pass
-                processed.append(d_str)
-        finally:
-            if hot_hist_rows:
-                _merge_parquet(
-                    self.dataset_path(DS_HOT_STOCK_HISTORY),
-                    _rows_to_df(hot_hist_rows),
-                    ["trade_date", "thscode"],
-                    ["trade_date", "rank"],
-                )
-            if processed:
-                done_days.update(processed)
-                state["backfill_special_days"] = sorted(done_days)
-                self.save_state(state)
-
-        return {"days_processed": len(processed), "remaining_days": max(0, len(cal_dates) - len(done_days))}
+        done = set(state.get("backfill_special_days") or [])
+        pending = sorted((d for d in sessions - done if d < cutoff.isoformat()), reverse=True)
+        processed = []
+        for day in pending[:max_days]:
+            self.sync_special_daily(session_date=day)
+            cap, data = adp.hot_stock_list_history(day)
+            self._archive_capture(cap)
+            if data.get("date") and data["date"] != day:
+                raise ValueError("hot stock list returned a different session")
+            avail = _now_utc_iso()
+            rows = [{"trade_date": day, "thscode": item["thscode"], "ticker": item.get("ticker"),
+                     "name": item.get("name"), "rank": item.get("rank"), "available_at": avail}
+                    for item in data.get("item") or [] if item.get("thscode")]
+            if rows:
+                _merge_parquet(self.dataset_path(DS_HOT_STOCK_HISTORY), _rows_to_df(rows),
+                               ["trade_date", "thscode"], ["trade_date", "rank"])
+            done.add(day)
+            state["backfill_special_days"] = sorted(done)
+            self.save_state(state)
+            processed.append(day)
+        return {"days_processed": len(processed), "remaining_days": len(pending) - len(processed)}
 
     # ── 9. Unified Daily Orchestrator ───────────────────────────────────────
     def run_daily(

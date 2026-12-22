@@ -64,7 +64,7 @@ if (Test-Path $caddyLog) {
 $managed = @(
     'Pulse3Api','Pulse3Caddy','Pulse3Patrol',
     'Pulse3AllAMarket','Pulse3IntradayRecord','Pulse3ExtRecord','Pulse3NewsRecord','Pulse3Tape',
-    'Pulse3NexusIntel','Pulse3NexusArena',
+    'Pulse3NexusIntel','Pulse3NexusArena','Pulse3ColdStorage','Pulse3Maintenance','Pulse3HithinkDaily','Pulse3HithinkWeekly',
     'Pulse3RefdataDaily','Pulse3RefdataWeekly','Pulse3Daily','Pulse3ForwardLog','Pulse3Weekly','Pulse3Jobs'
 )
 $taskRows = @()
@@ -84,9 +84,18 @@ foreach ($tn in $managed) {
     }
 }
 
+$storage = "$root\var\lake\cold-storage.json"
+$daysToReserve = $null
+if (Test-Path -LiteralPath $storage -PathType Leaf) {
+    $sample = Get-Content -LiteralPath $storage -Raw | ConvertFrom-Json
+    if ($sample.measured_at -gt [DateTimeOffset]::UtcNow.AddHours(-48).ToUnixTimeSeconds()) {
+        $daysToReserve = $sample.days_to_reserve
+    }
+}
 $payload = [ordered]@{
     host             = [ordered]@{
         disk_free_gb     = $freeGb
+        days_to_reserve  = $daysToReserve
         recent_502_count = $recent502
         api_healthz_ok   = $apiOk
     }

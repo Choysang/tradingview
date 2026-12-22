@@ -227,6 +227,17 @@ def test_a_restart_continues_the_day_keeps_a_blocked_host_closed_and_merges_into
     assert df2.select(pl.struct(X.SORT_KEYS).n_unique()).item() == df2.height
 
 
+def test_disabled_source_never_probed_and_grid_coverage_counts_only_realtime(conn, lake, legacy_root):
+    _, net, svc, _, rec = setup(conn, lake, legacy_root, at(15, 58, 5))
+    conn.execute("UPDATE core.source_endpoint SET enabled=false WHERE source_id='native_ext_eastmoney'")
+    rec.run(DAY)
+    man, df = frame_of(svc)
+    cov = man["coverage_document"]
+    assert net.count(X.EM_HOST) == 0 and cov["disabled_hosts"] == [X.EM_HOST]
+    assert cov["grid_minutes"] == {"expected": 421, "observed": 3, "missing": 418}
+    assert df["kind"].unique().to_list() == ["grid"]
+
+
 def test_not_a_trading_day_weekend_and_stale_stamps(conn, lake, legacy_root):
     world, net, svc, fetcher, rec = setup(conn, lake, legacy_root, datetime(2026, 11, 8, 9, 0))
     s = rec.run(date(2026, 11, 8), time(9, 10))

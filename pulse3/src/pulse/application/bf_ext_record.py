@@ -150,6 +150,7 @@ class ExtRecorder:
         self.seq = 0
         self.disk_low = False
         self.restarted = False
+        self.disabled: list[str] = []
         self.confirmed = False              # an index / ETF quote stamped on the session date was seen: only then is anything published
         self.day: date | None = None
         self.stats: dict[str, Any] = {"polls": {}, "rows": {}, "missed": 0, "failed_requests": 0, "error_count": 0, "errors": [], "blocked": {}}
@@ -319,8 +320,16 @@ class ExtRecorder:
                         "cadence_seconds": {"tencent": self.cadence.tencent_seconds, "cffex": self.cadence.cffex_seconds,
                                             "eastmoney": "close and end steps only"},
                         "steps_done": sorted(self.clock.done), "blocked_hosts": dict(self.stats["blocked"]),
+                        "disabled_hosts": sorted(self.disabled),
+                        "last_grid_cst": self.clock.last_grid.isoformat() if self.clock.last_grid else None,
                         "units": {h: X.ENDPOINT_POLICIES[X.HOST_ENDPOINT[h][1]]["units"] for h in X.HOSTS},
                         "recorder_summary": {k: self.stats[k] for k in ("polls", "rows", "missed", "failed_requests", "error_count")}}
+            if final:
+                # A minute bar has no evidence of a live poll. Count only observed realtime grid minutes.
+                observed = merged if compact else new_df
+                minutes = observed.filter(pl.col("kind") == "grid")["poll_at"].dt.truncate("1m").n_unique()
+                expected = missed(None, datetime.combine(day, GRID_WINDOW[1])) + 1
+                coverage["grid_minutes"] = {"expected": expected, "observed": minutes, "missing": max(0, expected - minutes)}
             manifest = svc.lake.commit_manifest(DATASET_EXT, [members[k] for k in sorted(members)], owner=owner,
                                                 meta={"row_count": total, "kind": "table", "session_date": day.isoformat(), "parts": sorted(members)})
             with svc.conn.transaction():
@@ -347,10 +356,18 @@ class ExtRecorder:
         prev = self.svc.latest_ready(DATASET_EXT, day)
         if prev and prev["coverage_document"].get("recorder") == X.RECORDER_ID:
             self.clock.done = set(prev["coverage_document"].get("steps_done") or ())
+            last = prev["coverage_document"].get("last_grid_cst")
+            if last:
+                self.clock.last_grid = datetime.fromisoformat(last)
+                self.stats["missed"] = prev["coverage_document"]["recorder_summary"]["missed"]
             self.restarted = True
             self.confirmed = True           # that version was only published after the day had been confirmed
         now = self.svc.clock()
         for host, spec in self.specs.items():
+            if not ingest_repo.endpoint_enabled(self.svc.conn, spec):
+                self.fetcher.close_host(host, "endpoint disabled")
+                self.disabled.append(host)
+                continue
             h = ingest_repo.load_health(self.svc.conn, spec, self.partition)
             if h.circuit == "open" and h.next_attempt_at is not None and now < h.next_attempt_at:
                 self.fetcher.close_host(host, f"health circuit open until {h.next_attempt_at.isoformat()}")
@@ -432,6 +449,7 @@ class ExtRecorder:
         if never:
             s.notes.append(f"never returned a price: {', '.join(never)}")
         s.notes += [f"blocked {h}: {why}" for h, why in self.stats["blocked"].items()]
+        s.notes += [f"disabled endpoint skipped: {host}" for host in self.disabled]
         s.notes += self.stats["errors"][:5]
 
     def run(self, day: date, until: time = STOP_AT) -> Summary:

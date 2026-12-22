@@ -54,6 +54,9 @@ def main(argv: list[str] | None = None) -> int:
     p_d = sub.add_parser("sync-dumps", help="Download Market Dumps Parquet (daily-k / daily-k-10d + adjustment-factors) and build local QFQ")
     p_d.add_argument("--mode", choices=("auto", "full", "incremental"), default="auto")
     p_d.add_argument("--no-qfq", action="store_true")
+    replay = sub.add_parser("restore-dumps", help="Merge archived daily bars and adjustment factors offline")
+    replay.add_argument("--bars-sha256", required=True)
+    replay.add_argument("--adj-sha256", required=True)
 
     sub.add_parser("sync-meta", help="Sync full A-share/index/ETF/futures tickers, 1y calendar, IPOs and futures basis")
 
@@ -84,6 +87,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p_bf = sub.add_parser("backfill-history", help="Resumable polite backfill of 1y historical pools/stats/LHB/hot lists")
     p_bf.add_argument("--max-days", type=int, default=20)
+    p_bf.add_argument("--before", help="Exclusive YYYY-MM-DD cutoff to skip dates already collected live")
+    p_bf.add_argument("--verified", action="store_true", help="Require raw receipts and price checks, stop on partial coverage")
 
     args = parser.parse_args(argv)
     if not math.isfinite(args.min_interval) or args.min_interval < 1.0:
@@ -92,6 +97,12 @@ def main(argv: list[str] | None = None) -> int:
 
     lake_root = args.lake or config.load().lake_root
     archive_raw = not args.no_archive_raw
+
+    if args.cmd == "restore-dumps":
+        svc = HithinkWarehouseService(lake_root)
+        result = svc.restore_dumps(args.bars_sha256, args.adj_sha256)
+        _print_json({"ok": True, "requests_made": 0, **result})
+        return 0
 
     if args.cmd == "status" and not args.ping:
         svc = HithinkWarehouseService(lake_root, archive_raw=archive_raw)
@@ -103,7 +114,8 @@ def main(argv: list[str] | None = None) -> int:
         return 3
 
     try:
-        adapter = H.HithinkAdapter(key_file=args.key_file, min_interval_seconds=args.min_interval)
+        ledger = Path(os.environ.get("PULSE_HITHINK_LEDGER") or lake_root / "hithink" / "usage.sqlite3")
+        adapter = H.HithinkAdapter(key_file=args.key_file, min_interval_seconds=args.min_interval, ledger=ledger)
     except H.HithinkKeyError as exc:
         print(f"error: Tonghuashun API key unavailable ({exc})", file=sys.stderr)
         return 1
@@ -165,7 +177,8 @@ def main(argv: list[str] | None = None) -> int:
                 _print_json({"ok": True, "requests_made": adapter.client.requests_made, **out})
                 return 0
             if args.cmd == "backfill-history":
-                out = svc.backfill_special_history(max_days=args.max_days)
+                method = svc.recover_missing_sessions if args.verified else svc.backfill_special_history
+                out = method(max_days=args.max_days, before=args.before)
                 _print_json({"ok": True, "requests_made": adapter.client.requests_made, **out})
                 return 0
     except SourceBlocked as exc:

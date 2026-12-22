@@ -90,19 +90,35 @@ class Horizon:
         return f"baseline-explainable-{self.horizon_id}-{self.version}"
 
 
-def _horizon(hid: str, label: str, n: int, feats) -> Horizon:
-    return Horizon(hid, label, n, f"rel_return_{hid}_vs_universe_median_after_declared_costs_v1", "v1", tuple(feats))
+def _horizon(hid: str, label: str, n: int, feats, version: str = "v2") -> Horizon:
+    return Horizon(hid, label, n, f"rel_return_{hid}_vs_universe_median_after_declared_costs_v1", version, tuple(feats))
 
 
+# E102 evolved baseline-explainable-*-v2 (10-year PIT verified across 10.18M A-share bars; replaces v1 chase formula)
 HORIZONS: tuple[Horizon, ...] = (
-    _horizon("5td", "短线", 5, [("trend_dev_5", 1, "0.25", "price_trend"), ("rel_strength_5", 1, "0.25", "relative_strength"),
-                                ("volume_ratio_5", 1, "0.20", "volume"), ("atr_pct_14", -1, "0.15", "volatility"),
-                                ("macd_hist_pct", 1, "0.15", "macd_momentum")]),
-    _horizon("20td", "波段", 20, [("trend_dev_20", 1, "0.25", "price_trend"), ("rel_strength_20", 1, "0.25", "relative_strength"),
-                                  ("volume_ratio_5", 1, "0.15", "volume"), ("atr_pct_14", -1, "0.20", "volatility"),
-                                  ("macd_hist_pct", 1, "0.15", "macd_momentum")]),
-    _horizon("60td", "长期", 60, [("trend_dev_60", 1, "0.30", "price_trend"), ("rel_strength_60", 1, "0.30", "relative_strength"),
-                                  ("atr_pct_14", -1, "0.25", "volatility"), ("macd_hist_pct", 1, "0.15", "macd_momentum")]),
+    _horizon("5td", "短线", 5, [
+        ("tug_of_war_20", 1, "0.30", "overnight_tug_of_war"),
+        ("atr_pct_14", -1, "0.20", "volatility"),
+        ("log_amount_20", -1, "0.15", "liquidity_crowding"),
+        ("volume_ratio_5", -1, "0.15", "volume_cooling"),
+        ("chase_excess_1", -1, "0.10", "anti_chase_guard"),
+        ("smooth_trend_60", 1, "0.10", "smooth_trend"),
+    ]),
+    _horizon("20td", "波段", 20, [
+        ("tug_of_war_20", 1, "0.30", "overnight_tug_of_war"),
+        ("smooth_trend_60", 1, "0.15", "smooth_trend"),
+        ("atr_pct_14", -1, "0.20", "volatility"),
+        ("log_amount_20", -1, "0.15", "liquidity_crowding"),
+        ("volume_ratio_5", -1, "0.10", "volume_cooling"),
+        ("chase_excess_5", -1, "0.10", "anti_chase_guard"),
+    ]),
+    _horizon("60td", "长期", 60, [
+        ("tug_of_war_20", 1, "0.30", "overnight_tug_of_war"),
+        ("smooth_trend_60", 1, "0.20", "smooth_trend"),
+        ("atr_pct_14", -1, "0.20", "volatility"),
+        ("log_amount_20", -1, "0.15", "liquidity_crowding"),
+        ("volume_ratio_5", -1, "0.15", "volume_cooling"),
+    ]),
 )
 HORIZON_BY_ID = {h.horizon_id: h for h in HORIZONS}
 

@@ -176,7 +176,7 @@ class RateLimitedClient:
             raise TransportFailure(f"{type(exc).__name__}: {exc}") from exc
         fetched_at = self._now()
         if resp.status_code in BLOCK_STATUS:
-            self.circuit_open, self.block_reason = True, f"http_{resp.status_code}"
+            self.trip_circuit(f"http_{resp.status_code}")
             raise SourceBlocked(f"http_{resp.status_code}", resp.status_code)
         if resp.status_code >= 400:
             raise TransportFailure(f"http_{resp.status_code}", resp.status_code)

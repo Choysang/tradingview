@@ -588,6 +588,12 @@ RECIPES: dict[str, Recipe] = {r.derived_id: r for r in (
     Recipe("volume_ratio_5", "volume_ratio", (("n", 5),), "volume_ratio", "identity"),
     Recipe("atr_pct_14", "atr", (("n", 14),), "atr", "over_close"),
     Recipe("macd_hist_pct", "macd", (), "hist", "over_close"),
+    # E102 evolved baseline-v2 recipes (overnight tug-of-war, smooth trend, crowding proxy, asymmetric anti-chase)
+    Recipe("tug_of_war_20", "tug_of_war", (("n", 20),), "tug_of_war", "identity"),
+    Recipe("smooth_trend_60", "smooth_trend", (("n", 60),), "smooth_trend", "identity"),
+    Recipe("log_amount_20", "log_amount_avg", (("n", 20),), "log_amount_avg", "identity"),
+    Recipe("chase_excess_1", "chase_excess", (("n", 1), ("threshold", 0.03)), "chase_excess", "identity"),
+    Recipe("chase_excess_5", "chase_excess", (("n", 5), ("threshold", 0.05)), "chase_excess", "identity"),
 )}
 
 

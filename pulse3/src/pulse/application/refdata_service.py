@@ -104,6 +104,8 @@ class RefDataService:
         """Refuse to start while a capture endpoint's circuit is open and its cooldown has not elapsed."""
         now = self._now()
         for spec in specs:
+            if spec.endpoint_id in (L.EP_SSE, L.EP_SZSE, L.EP_EASTMONEY) and not ingest_repo.endpoint_enabled(self.conn, spec):
+                raise SourceBlocked(f"endpoint_disabled:{spec.source_id}/{spec.endpoint_id}")
             st = ingest_repo.load_health(self.conn, spec, partition)
             if st.circuit == "open" and st.next_attempt_at and now < st.next_attempt_at:
                 raise SourceBlocked(f"circuit_open:{spec.source_id}/{spec.endpoint_id} until {st.next_attempt_at.isoformat()}")
@@ -765,6 +767,102 @@ class RefDataService:
             raise
 
     # ---- listing dates --------------------------------------------------------------------------------------------
+    def listings_from_hithink(self, *, min_rows: int = 4000) -> Summary:
+        """Publish the same universe from a recent local A-share inventory. Never probe a blocked host."""
+        from pulse.adapters.sources import hithink as H
+
+        now = self._now()
+        path = self.lake.root / "hithink" / "datasets" / "tickers.parquet"
+        if not path.is_file():
+            raise RefDataError("missing HiThink inventory; run sync-meta first")
+        data = path.read_bytes()
+        tickers = pl.read_parquet(io.BytesIO(data)).filter(pl.col("asset_type") == "a-share")
+        if not tickers.height or tickers["snapshot_date"].n_unique() != 1 or tickers["available_at"].n_unique() != 1:
+            raise RefDataError("empty or mixed HiThink snapshot")
+        snapshot = date.fromisoformat(tickers["snapshot_date"][0])
+        available = datetime.fromisoformat(tickers["available_at"][0])
+        if (available.tzinfo is None or not now - timedelta(days=7) <= available <= now
+                or available.astimezone(C.CST).date() != snapshot):
+            raise RefDataError("stale or future HiThink inventory")
+        lists = {"XSHG": ("hithink", []), "XSHE": ("hithink", [])}
+        seen = set()
+        for row in tickers.iter_rows(named=True):
+            code = row["ticker"]
+            if not isinstance(code, str) or not code.startswith((*MAIN_PREFIXES, "300", "301")):
+                continue
+            venue = ident.venue_for_code(code)
+            if (code in seen or row["exchange"] != ident.SUFFIX[venue]
+                    or row["thscode"] != f"{code}.{row['exchange']}"):
+                raise RefDataError("duplicate or mismatched HiThink ticker")
+            seen.add(code)
+            listed = date.fromisoformat(row["list_date"]) if row["list_date"] else None
+            if listed and listed > snapshot:
+                continue
+            lists[venue][1].append({"code": code, "list_date": listed, "name": row["name"]})
+        if any(len(items) < max(1, min_rows // 4) for _, items in lists.values()):
+            raise RefDataError("incomplete HiThink exchange coverage")
+        summary = Summary("refdata listings from HiThink")
+        spec = self._spec(L.SOURCE_ID, L.OUT_LISTINGS)
+        batch_id, owner = self._begin(spec, "listings:all")
+        try:
+            ref = self.lake.put_bytes(data, owner=owner, kind="raw", suffix=".parquet")
+            with self.conn.transaction():
+                rid, _ = ingest_repo.insert_raw_object(
+                    self.conn, source_id=H.SOURCE_ID, endpoint_id=H.EP_TICKERS_LIST,
+                    source_schema_version=H.SCHEMA_VERSION, source_record_key=f"warehouse:tickers:{snapshot}",
+                    content_hash=ref.sha256, storage_uri=ref.rel_path, mime_type="application/vnd.apache.parquet",
+                    published_at=None, source_time_precision="unknown", first_seen_at=available, ingested_at=now)
+                ingest_repo.add_batch_member(self.conn, batch_id, rid, now)
+            self._publish_listings(lists, batch_id, owner, summary, min_rows, local_source={
+                "sources": {"hithink": "HiThink Fuyao local tickers inventory"},
+                "snapshot_date": snapshot.isoformat(), "inventory_sha256": ref.sha256,
+                "inventory_available_at": available.isoformat(),
+            })
+        except Exception:
+            self._fail_batch(batch_id, owner)
+            raise
+        return summary
+
+    def _publish_listings(self, lists: dict[str, tuple[str, list[dict]]], batch_id: uuid.UUID, owner: str,
+                          s: Summary, min_rows: int, *, local_source: dict | None = None) -> pl.DataFrame:
+        self._end_raw(batch_id, owner, release=False)
+        rows = []
+        for tag, items in lists.values():
+            s.add(f"{tag}_rows", len(items))
+            for r in items:
+                try:
+                    venue = ident.venue_for_code(r["code"])
+                except ValueError:
+                    s.add("codes_unsupported")
+                    continue
+                rows.append({"instrument_id": instrument_id_of(r["code"]), "code": r["code"], "listed_on": r["list_date"], "exchange": venue, "source": tag, "name": r.get("name")})
+        if len(rows) < min_rows:
+            raise RefDataError(f"only {len(rows)} listing rows fetched (< {min_rows}); not published")
+        now = self._now()
+        frame = (pl.DataFrame(rows, schema={"instrument_id": pl.String, "code": pl.String, "listed_on": pl.Date, "exchange": pl.String, "source": pl.String, "name": pl.String})
+                 .unique("code", keep="last").sort("code").with_columns(pl.lit(now).cast(pl.Datetime("us", "UTC")).alias("available_at"))
+                 .select(list(C.LISTING_SCHEMA)))
+        s.counts["listings"] = frame.height
+        s.counts["listing_date_null"] = frame["listed_on"].null_count()
+        digest = hashlib.sha256(frame.select("code", "listed_on", "source", "name").write_csv().encode()).hexdigest()
+        prev = market_repo.latest_ready(self.conn, C.LISTING_DATASET)
+        if local_source and prev and frame.height < prev["row_count"] * 0.95:
+            raise RefDataError("HiThink inventory shrank by more than 5%; check coverage before publishing")
+        if prev is not None and (prev["coverage_document"] or {}).get("listings_sha256") == digest:
+            s.add("snapshots_unchanged")
+            self.lake.release(owner)
+        else:
+            cov = {"dataset": C.LISTING_DATASET, "listings_sha256": digest, "rows": frame.height, "sources": {"sse": "SSE main board A list (XSHG)", "szse": "SZSE A-share list (XSHE)",
+                                                     "eastmoney": "Eastmoney stock list f26, used per exchange only when that exchange list was unreachable"},
+                   "rows_by_source": dict(frame["source"].value_counts().iter_rows()),
+                   "scope": "Shanghai main board + all Shenzhen A shares; STAR and BSE are not in the legacy table either",
+                   "note": "core.instrument.listed_on is NOT written by this producer (a cutover decision)"}
+            if local_source:
+                cov.update(local_source)
+            pub = self._publish(C.LISTING_DATASET, {"all": frame}, contract="EvidenceDocument", coverage=cov, batch_id=batch_id, owner=owner, watermark=now)
+            s.counts["manifest_version_listings"] = pub["manifest_version"]
+        return frame
+
     def _eastmoney_rows(self, adapter: L.ListingAdapter, spec: EndpointSpec, partition: str, batch_id: uuid.UUID, owner: str, s: Summary) -> list[dict]:
         """The whole Eastmoney list (pages of 100, 1 request per second); an incomplete list (fewer rows than the declared total) is an error."""
         rows: dict[str, dict] = {}
@@ -814,38 +912,7 @@ class RefDataService:
                 for exch in ("XSHG", "XSHE"):
                     if exch not in lists:
                         lists[exch] = ("eastmoney", [r for r in em_rows if ident.venue_for_code(r["code"]) == exch])
-            self._end_raw(batch_id, owner, release=False)
-            rows = []
-            for exch, (tag, items) in lists.items():
-                s.counts[f"{tag}_rows"] = len(items)
-                for r in items:
-                    try:
-                        venue = ident.venue_for_code(r["code"])
-                    except ValueError:
-                        s.add("codes_unsupported")
-                        continue
-                    rows.append({"instrument_id": instrument_id_of(r["code"]), "code": r["code"], "listed_on": r["list_date"], "exchange": venue, "source": tag, "name": r.get("name")})
-            if len(rows) < min_rows:
-                raise RefDataError(f"only {len(rows)} listing rows fetched (< {min_rows}); not published")
-            now = self._now()
-            frame = (pl.DataFrame(rows, schema={"instrument_id": pl.String, "code": pl.String, "listed_on": pl.Date, "exchange": pl.String, "source": pl.String, "name": pl.String})
-                     .unique("code", keep="last").sort("code").with_columns(pl.lit(now).cast(pl.Datetime("us", "UTC")).alias("available_at"))
-                     .select(list(C.LISTING_SCHEMA)))
-            s.counts["listings"] = frame.height
-            s.counts["listing_date_null"] = frame["listed_on"].null_count()
-            digest = hashlib.sha256(frame.select("code", "listed_on", "source", "name").write_csv().encode()).hexdigest()
-            prev = market_repo.latest_ready(self.conn, C.LISTING_DATASET)
-            if prev is not None and (prev["coverage_document"] or {}).get("listings_sha256") == digest:
-                s.add("snapshots_unchanged")
-                self.lake.release(owner)
-            else:
-                cov = {"dataset": C.LISTING_DATASET, "listings_sha256": digest, "rows": frame.height, "sources": {"sse": "SSE main board A list (XSHG)", "szse": "SZSE A-share list (XSHE)",
-                                                         "eastmoney": "Eastmoney stock list f26, used per exchange only when that exchange list was unreachable"},
-                       "rows_by_source": dict(frame["source"].value_counts().iter_rows()),
-                       "scope": "Shanghai main board + all Shenzhen A shares; STAR and BSE are not in the legacy table either",
-                       "note": "core.instrument.listed_on is NOT written by this producer (a cutover decision)"}
-                pub = self._publish(C.LISTING_DATASET, {"all": frame}, contract="EvidenceDocument", coverage=cov, batch_id=batch_id, owner=owner, watermark=now)
-                s.counts["manifest_version_listings"] = pub["manifest_version"]
+            frame = self._publish_listings(lists, batch_id, owner, s, min_rows)
             used = {"sse": sse_spec, "szse": szse_spec, "eastmoney": em_spec}
             for tag in sorted({t for t, _ in lists.values()}):
                 self._success(used[tag], partition, new_records=frame.height, newest=None, ready=True)

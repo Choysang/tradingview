@@ -7,14 +7,16 @@
 # -Mode full       (manual / first bootstrap): force 10-year full Market Dump daily-k + adjustment-factors + local ratio QFQ.
 # -Mode financials (manual / scheduled batch): resumable consolidated PIT financial statements (10 codes/req).
 # -Mode backfill   (manual): resumable polite 1-year backfill of historical limit pools, stats, LHB & hot stock lists.
+# -Mode recovery   (finite catch-up): verify previously empty sessions against raw bars before publishing.
 # Stop switch: create C:\pulse3\switches\hithink.off to pause all calls cleanly (exits 3).
 # Exit codes: 0 ok, 1 failure/auth, 2 blocked/rate-limited, 3 unreachable/switch-off.
 param(
-    [ValidateSet('daily', 'weekly', 'auction', 'full', 'financials', 'backfill')]
+    [ValidateSet('daily', 'weekly', 'auction', 'full', 'financials', 'backfill', 'recovery')]
     [string]$Mode = 'daily',
     [int]$MaxCodes = 300,
     [int]$MaxDays = 20,
-    [int]$MaxSectors = 250
+    [int]$MaxSectors = 250,
+    [string]$Before
 )
 . C:\pulse3\pulse3_env.ps1
 Set-Location "$root\app"
@@ -60,6 +62,19 @@ switch ($Mode) {
     }
     'backfill' {
         Step 'backfill-history' @('backfill-history', '--max-days', "$MaxDays")
+    }
+    'recovery' {
+        if ($Before -notmatch '^\d{4}-\d{2}-\d{2}$' -or $MaxDays -lt 1 -or $MaxDays -gt 40) { exit 1 }
+        if ((Test-Path -LiteralPath "$root\switches\hithink_backfill.off") -or
+            (Test-Path -LiteralPath "$root\var\lake\hithink\backfill-pending.jsonl")) {
+            Add-Content $log 'Recovery paused. Check the backfill switch and any pending receipts.'
+            exit 3
+        }
+        # Reserve the rest of the shared daily allowance for normal collection.
+        $env:PULSE_HITHINK_DAILY_CAP = [Math]::Min(350, [int]$env:PULSE_HITHINK_DAILY_CAP)
+        $env:POLARS_MAX_THREADS = '1'
+        [Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal'
+        Step 'verified-backfill' @('--min-interval', '1.15', 'backfill-history', '--verified', '--before', $Before, '--max-days', "$MaxDays")
     }
 }
 exit $final

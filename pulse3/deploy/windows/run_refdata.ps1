@@ -1,13 +1,11 @@
 # pulse3 NATIVE reference-data producers: ratio-adjusted daily bars, index bars, board membership, listing dates.
-# NOT REGISTERED anywhere, not even by cutover.ps1: its datasets are NEW ids (*_native_*), so consumers switch in a separate,
-# later step (LEGACY_TRIAGE step 2) together with the retirement of the legacy warehouse import (the old system fetches the same data from the same server IP; two systems would double the requests to Sina/Tencent).
 # Every step honours <= 1 request per second and stops at the first block (exit code 2: later steps are skipped, what was fetched is published).
 # Never run it from the development PC: the full universe is thousands of requests.
 #
 # -Mode daily    (intended weekdays 16:10 Asia/Shanghai, after the 16:00 finality time of a daily bar)
 #     index-bars (6 requests) then adjusted-bars --mode refresh (about universe/50 quote requests + 2 per ex-right / gap / new code).
 # -Mode weekly   (intended Saturday morning)
-#     listings (2 requests) then boards (about 1000 requests, resumable within the day, publishes only a complete snapshot).
+#     Offline listings from the local HiThink inventory, then independent board membership downloads.
 #     The weekly run must have happened once before the first daily run: the daily refresh takes its universe from the listing dataset.
 # -Mode backfill (manual, repeat until it reports nothing left): adjusted-bars --universe-listings --max-codes N, 2 requests per code,
 #     resumable cursor; start it once after `weekly`, one batch of codes per run, and only on the server.
@@ -27,7 +25,7 @@ function Step($name, [string[]]$argv) {
     & $py -m pulse.workers.refdata @argv *>> $log
     $code = $LASTEXITCODE
     Add-Content $log "== $(Get-Date -Format s) $name exit $code"
-    if ($code -ne 0 -and $script:final -eq 0) { $script:final = $code }
+    if ($code -eq 2 -or ($code -ne 0 -and $script:final -eq 0)) { $script:final = $code }
 }
 switch ($Mode) {
     'daily' {
@@ -37,7 +35,7 @@ switch ($Mode) {
         if ($env:PULSE_REFDATA_SOURCE -eq 'native') { Step 'register-native' @('register-native') }
     }
     'weekly' {
-        Step 'listings' @('listings')
+        Step 'listings' @('listings', '--source', 'hithink')
         Step 'boards' @('boards')
     }
     'backfill' {
